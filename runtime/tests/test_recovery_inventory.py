@@ -533,6 +533,31 @@ class RetireMissingGroupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(stored.get('retired_bindings'))
                 self.assertFalse(any(name == 'tabs' for name, _ in self.calls))
 
+    async def test_same_session_owned_replacement_cannot_displace_unverified_binding(self):
+        for protection in ('legacy', 'retained draft'):
+            with self.subTest(protection=protection):
+                self.prepare_passive_scope()
+                self.saved['pages_session'] = self.saved['session']
+                self.pages[-1]['ownership'] = 'mine'
+                if protection == 'legacy':
+                    del self.saved['passive_scope']
+                else:
+                    old = self.saved['pages'][0]
+                    self.saved['retained'] = [[[self.saved['session'], old['targetId'], old['url']], 'Unsaved draft']]
+                self.path.write_text(json.dumps(self.saved), encoding='utf-8')
+                before = copy.deepcopy((self.pages, self.groups))
+                actor, replies = self.connect()
+                await actor.handle(self.cleanup_request('resume'))
+                self.assertEqual(replies[-1]['result']['structuredContent'].get('decision'), 'block')
+                await actor.handle(self.tabs_request('new', url='https://example.com/fresh'))
+                self.assertTrue(replies[-1]['result'].get('isError'), replies[-1])
+                stored = json.loads(self.path.read_bytes())
+                for field in ('pages', 'prior_bindings', 'groups', 'retained', 'used_tabs', 'outputs'):
+                    self.assertEqual(stored[field], self.saved[field], field)
+                self.assertFalse(stored.get('retired_bindings'))
+                self.assertEqual((self.pages, self.groups), before)
+                self.assertFalse(any(name == 'tabs' for name, _ in self.calls))
+
     async def test_risky_dispatch_invalidates_passive_proof_before_response_loss(self):
         self.prepare_passive_scope()
         old = self.saved['pages'][0]

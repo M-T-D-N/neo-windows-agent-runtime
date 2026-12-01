@@ -742,13 +742,6 @@ class Bridge:
             return dict(autoRetiredGroupId=group, stateRevision=revision, absenceVerified=evidence,
                         freshInventoryRequired=True, browserTabsChanged=False, requestedActionExecuted=False,
                         nextStep='List tabs now and use the new receipt. Resume any remaining recorded groups before new work.')
-        # A zero-candidate resume in the same session can otherwise fall through
-        # to save([]), silently forgetting an unclassified or protected binding.
-        for group in missing:
-            if (record.get('pages_session') == self.tool_session
-                    and not any(p.get('groupId') == group for p in info['pages'])):
-                raise UpstreamError('Prior group lacks confirmed read-only work or has pending review; '
-                                    'preserve the binding. Inspect restore candidates or explicitly retire/abandon it.')
 
     async def prepare_task(self, *, claim=True, recovery=None, allow_expired=False, auto_guard=None):
         if not self.task_state:
@@ -761,6 +754,17 @@ class Bridge:
             retired = await self.auto_retire_passive_group(info, auto_guard)
             if retired:
                 return retired
+        record = self.task_state.record
+        if (recovery is None and record.get('pages_session') == self.tool_session
+                and isinstance(info.get('targets'), list)):
+            physical = set(info['targets'])
+            groups = self.task_state.recorded_group_targets(record)
+            if any(p.get('groupId') in groups and physical.isdisjoint(groups[p['groupId']])
+                   for p in record['pages']):
+                # A replacement can already be marked mine. Persisting that inventory
+                # here would silently overwrite the original binding, even on a block.
+                raise UpstreamError('Original task targets disappeared; preserve the binding. '
+                                    'Resume to verify absence, inspect restore candidates, or explicitly retire/abandon it.')
         tabs_schema = next((tool.get('inputSchema',{}) for tool in self.catalog['catalog']['tools'] if tool.get('name')=='tabs'), {})
         actions = tabs_schema.get('properties',{}).get('action',{}).get('enum',[])
         expired = {r['groupId']:r for r in self.task_state.expired_recovery(info['pages'], info['groups'])}
