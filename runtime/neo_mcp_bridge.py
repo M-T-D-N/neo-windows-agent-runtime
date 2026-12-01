@@ -566,12 +566,31 @@ class Bridge:
         prior = [p for p in record['pages'] + record.get('prior_bindings', []) if p.get('groupId') == old_group]
         prior_urls = {p['url'] for p in prior}
         prior_tabs = {p['tabId'] for p in prior}
-        if (old_group in group_ids or old_targets.intersection(ids)
+        if (old_targets.intersection(ids)
                 or any(t.get('tabId') in prior_tabs for t in targets + tabs)):
             # A browser tab can survive a renderer replacement, group move and
             # navigation. Older records lack a browser generation, so even an
             # ambiguous tab-ID match is evidence to preserve, never to claim.
             raise UpstreamError('Recorded group, target, or possible restored page still exists; preserve the binding')
+        remaining_owners = {}
+        if old_group in groups_by_id:
+            if not abandon:
+                raise UpstreamError('Recorded group still exists. For an explicitly authorized fresh start, '
+                                    'use abandon to check the original tab IDs and preserve all current tabs.')
+            # A surviving group is a container. Its new members must remain outside
+            # this task, including when the next inventory saves native mine pages.
+            for page in pages:
+                if page.get('groupId') != old_group:
+                    continue
+                owner = (page.get('ownership'), page.get('ownerAgentId'))
+                if not (owner == ('user', None) or
+                        (owner[0] == 'other-agent' and isinstance(owner[1], str) and owner[1].strip())):
+                    raise UpstreamError('Replacement group member has current-task or uncertain ownership; preserve the binding')
+                if remaining_owners.setdefault(page['targetId'], owner) != owner:
+                    raise UpstreamError('Replacement group aliases disagree on ownership; preserve the binding')
+            members = {t['targetId'] for t in tabs if t.get('groupId') == old_group}
+            if not members or remaining_owners.keys() != members:
+                raise UpstreamError('Replacement group members lack complete ownership evidence; preserve the binding')
         if not abandon and any(row['url'] in prior_urls and
                                (row['type'] not in ('service_worker', 'shared_worker', 'worker') or
                                 'tabId' in row or 'windowId' in row) for row in targets):
@@ -584,7 +603,10 @@ class Bridge:
                for row in targets):
             raise UpstreamError('Unmapped browser target may be a restoring tab; preserve the recorded binding')
         counts = {'nativeTabs': len(physical), 'nativeTargets': len(ids), 'nativeGroups': len(group_ids)}
+        if abandon:
+            counts['liveGroupPreserved'] = old_group in groups_by_id
         fingerprint = (
+            remaining_owners,
             {i: (g['windowId'], sorted(g['tabIds'])) for i, g in groups_by_id.items()},
             {i: w['tabCount'] for i, w in windows_by_id.items()},
             {i: tuple(t.get(key) for key in ('type', 'subtype', 'url', 'tabId', 'windowId'))
@@ -597,7 +619,7 @@ class Bridge:
             raise UpstreamError('Retirement requires a durable task and an existing Neo session')
         if not assessment:
             await self.ensure_ready(allow_start=False)
-        observation_session = self.tool_session if assessment else None
+        observation_session = self.tool_session if assessment or abandon else None
         _, first = await self.verify_retirement_absence(
             baseline, selection, abandon=abandon, observation_session=observation_session)
         if await self.guard_endpoint() is False:
@@ -685,7 +707,9 @@ class Bridge:
             return prefix + 'read-only restored candidates: ' + json.dumps(missing)
         return (prefix + 'No restored candidates for ' + json.dumps(no_match)
                 + '. Candidate absence does not prove tab absence. Use assess_retirement with the exact old '
-                  'group ID, then retire only after user authorization. '
+                  'group ID, then retire only after user authorization. If the user explicitly gives up the old '
+                  'binding and the group contains replacement tabs, use begin and abandon with its exact revision '
+                  'and recorded targets. Leave the replacement tabs open. '
                   'read-only restored candidates: ' + json.dumps(missing))
 
     async def prepare_task(self, *, claim=True, recovery=None, allow_expired=False):

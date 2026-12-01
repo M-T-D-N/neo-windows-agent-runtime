@@ -73,7 +73,8 @@ TOOL['description'] += (' Retire is a separate, explicitly authorized operation 
                         'Assess_retirement checks the exact old group without starting Neo or writing a binding. '
                         'Retire rechecks native browser inventory before archiving the authorized binding. '
                         'Abandon archives only an exact old binding after direct user authorization and conclusive '
-                        'absence of all its original native IDs. It preserves every live tab and transfers no ownership.')
+                        'absence of all original tab and target IDs. A group containing only verified replacement '
+                        'tabs outside this task stays open. No ownership is transferred.')
 TOOL['inputSchema']['properties']['parked_binding'] = {
     **TOOL['inputSchema']['properties']['retirement'],
     'description': ('unpark_recovery only, for returning older parked records to recovery. Use begin for '
@@ -82,8 +83,9 @@ TOOL['inputSchema']['properties']['parked_binding'] = {
 TOOL['inputSchema']['properties']['abandonment'] = {
     **TOOL['inputSchema']['properties']['retirement'],
     'description': ('abandon only. Requires direct authorization to give up this exact prior group and all '
-                    'its target IDs at the current revision. If the original group or any original target or tab '
-                    'ID is live or inventory is uncertain, preserve the binding. Same-address tabs with different '
+                    'its target IDs at the current revision. The original group can remain with verified replacement '
+                    'tabs outside this task. A surviving original target or tab ID, or uncertain inventory, blocks '
+                    'abandonment. Same-address tabs with different '
                     'identities stay open and unclaimed. This changes only the current task record.'),
 }
 

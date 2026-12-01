@@ -459,18 +459,68 @@ class RetireMissingGroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(stale_output[-1]['result'].get('isError'))
         self.assertEqual(self.pages[:-1], visible_pages)
 
+    async def test_abandon_leaves_replacement_members_in_their_existing_group(self):
+        self.setup_task()
+        old = self.saved['pages'][0]
+        self.groups.append(dict(id='old-group'))
+        self.pages.extend([
+            dict(old, targetId='new-tab', tabId=41, pageId=41, windowId=30,
+                 url='chrome://newtab/', ownership='user', ownerAgentId=None),
+            dict(old, targetId='same-url-peer', tabId=42, pageId=42, windowId=30,
+                 ownership='other-agent', ownerAgentId='peer'),
+        ])
+        pages, groups = copy.deepcopy((self.pages, self.groups))
+        bridge, output = self.connect()
+        await bridge.handle(self.cleanup_request('resume'))
+        self.assertEqual(output[-1]['result']['structuredContent']['decision'], 'block')
+        await bridge.handle(self.cleanup_request('begin'))
+        state = output[-1]['result']['structuredContent']
+        selection = dict(self.selection, revision=state['stateRevision'])
+        await bridge.handle(self.cleanup_request(retirement=selection))
+        self.assertIn('Recorded group still exists', output[-1]['result']['structuredContent']['reason'])
+        await bridge.handle(self.cleanup_request('abandon', abandonment=selection))
+        result = output[-1]['result']['structuredContent']
+        self.assertEqual(result.get('abandonedGroupId'), 'old-group', result)
+        self.assertTrue(result['recordedIdentitiesAbsent']['liveGroupPreserved'])
+        self.assertEqual((self.pages, self.groups), (pages, groups))
+        self.assertEqual(json.loads(self.path.read_bytes())['pages'], [self.saved['pages'][1]])
+        reconnected, replies = self.connect()
+        await reconnected.handle(self.tabs_request('list'))
+        receipt = replies[-1]['result']['_meta']['com.workspace.neo/inventory_receipt']
+        await reconnected.handle(self.tabs_request('new', url='https://example.com/new', inventory_receipt=receipt))
+        self.assertFalse(replies[-1]['result'].get('isError'))
+        self.assertEqual([p['targetId'] for p in self.pages[len(pages):]], ['fresh-target'])
+        self.assertEqual((self.pages[:len(pages)], self.groups), (pages, groups))
+        saved_targets = {p['targetId'] for p in json.loads(self.path.read_bytes())['pages']}
+        self.assertTrue(saved_targets.isdisjoint({'old-target', 'new-tab', 'same-url-peer'}))
+        self.assertEqual(self.neighbor.read_text(encoding='utf-8'), 'unrelated untouched')
+
     async def test_abandon_rejects_original_ids_unverified_inventory_or_stale_record(self):
-        for case in ('group', 'target', 'tab', 'stale', 'incomplete', 'drift', 'unconfirmed'):
+        for case in ('mine', 'unknown-owner', 'missing-alias', 'owner-drift', 'target', 'tab',
+                     'stale', 'incomplete', 'drift', 'unconfirmed'):
             with self.subTest(case=case):
                 self.setup_task()
                 old = self.saved['pages'][0]
-                if case in ('group', 'target', 'tab'):
-                    current = dict(old, targetId='different-target', groupId='different-group',
-                                   tabId=41, pageId=41, windowId=30, ownership='user')
-                    key = dict(group='groupId', target='targetId', tab='tabId')[case]
-                    current[key] = old[key]
+                if case in ('mine', 'unknown-owner', 'missing-alias', 'owner-drift', 'target', 'tab'):
+                    current = dict(old, targetId='different-target', tabId=41, pageId=41,
+                                   windowId=30, ownership='user', ownerAgentId=None)
+                    if case in ('target', 'tab'):
+                        key = dict(target='targetId', tab='tabId')[case]
+                        current[key] = old[key]
+                        current['groupId'] = 'different-group'
+                    if case == 'mine':
+                        current['ownership'] = 'mine'
+                    if case == 'unknown-owner':
+                        current['ownership'] = 'other-agent'
                     self.pages.append(current)
                     self.groups.append(dict(id=current['groupId']))
+                    if case == 'missing-alias':
+                        self.inventory_transform = lambda n, d: d.update(pages=d['pages'][:-1])
+                    if case == 'owner-drift':
+                        def change_owner(count, data):
+                            if count == 2:
+                                data['pages'] = [*data['pages'][:-1], dict(current, ownership='other-agent', ownerAgentId='peer')]
+                        self.inventory_transform = change_owner
                 if case == 'incomplete':
                     self.disagree = True
                 if case == 'drift':

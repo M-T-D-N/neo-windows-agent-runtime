@@ -27,6 +27,11 @@ or change permissions.
 4. On session replacement, reconcile physical targets and task records. Preserve
    ambiguous/other-owned tabs. Do not work around an ownership conflict by opening
    duplicate tabs or claiming another active owner.
+   When the user explicitly gives up an exact prior binding, use the latest
+   revision, group and complete target IDs from `begin` with `workspace_cleanup
+   abandon`. Leave replacement tabs in that group open. After success, use
+   the receipt from a fresh tab list. Original tab/target IDs and unresolved
+   ownership remain protected.
 5. Observe → act → verify. Handle expected confirmation dialogs explicitly within
    user authorization. Dismiss `beforeunload` unless unsaved contents are safely
    saved/recovered or their loss is explicitly authorized. A timeout/response loss

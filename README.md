@@ -164,8 +164,11 @@ address might be a restored tab or one opened separately. If the user
 explicitly gives up the exact old binding, use `workspace_cleanup abandon`
 with `abandonment: {group_id, revision, target_ids, confirmed: true}`.
 The bridge checks the native inventories before archiving the old record.
-Any surviving original group, physical target or tab ID, incomplete
-inventory, or concurrent change blocks abandonment. Same-address tabs
+The old group may still contain replacement tabs. Leave those tabs open.
+Abandonment requires both inventories to show that each replacement belongs
+to the user or an identified other agent, with matching membership and ownership.
+Any surviving original physical target or tab ID, incomplete inventory, or
+concurrent change blocks abandonment. Same-address tabs
 with different identities stay open under their current owners. No tab is
 closed, claimed, or navigated by abandonment. Fetch a fresh tab list and use
 an existing compatible tab when permitted before opening another.
