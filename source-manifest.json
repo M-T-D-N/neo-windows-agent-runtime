@@ -30,7 +30,7 @@
   "runtime/neo_background_launch.py": "be997e1d77fd1671f1e1a31ac24f935de49712f89cda2226fd850a6513568acf",
   "runtime/neo_cleanup.py": "d2c820bfc76c6efcadf9e4bd56e029dc23b1dfc8dbf8e58e42e5f713e111c8e6",
   "runtime/neo_endpoint_identity.py": "bf7c8a929b484615cdc13563ae950bdc30c5a39e9e64fbb7706fec85f3b012db",
-  "runtime/neo_mcp_bridge.py": "2ba98cbf8cd422a5941e9cdee41741cea60f5cb59980e29c070a61007b9cdbfc",
+  "runtime/neo_mcp_bridge.py": "b22bf116821a5df609a4272550a9b0f9c7902cd3cc0108a4b32c42130c7ce138",
   "runtime/neo_operation_boundary.py": "739ca02c0463900fa02b28507b1be4dfbdc78a48e8e96ac444f47236f45aafef",
   "runtime/neo_tab_identity.py": "b597de788ae8bfba15c781530641dc75dc7ed72c90931594887899549be94951",
   "runtime/neo_task_state.py": "65c969a38dbe273b1dc622b68e469f4d5276b59d8edb12edef65063785efc13a",

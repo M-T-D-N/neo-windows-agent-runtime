@@ -754,17 +754,6 @@ class Bridge:
             retired = await self.auto_retire_passive_group(info, auto_guard)
             if retired:
                 return retired
-        record = self.task_state.record
-        if (recovery is None and record.get('pages_session') == self.tool_session
-                and isinstance(info.get('targets'), list)):
-            physical = set(info['targets'])
-            groups = self.task_state.recorded_group_targets(record)
-            if any(p.get('groupId') in groups and physical.isdisjoint(groups[p['groupId']])
-                   for p in record['pages']):
-                # A replacement can already be marked mine. Persisting that inventory
-                # here would silently overwrite the original binding, even on a block.
-                raise UpstreamError('Original task targets disappeared; preserve the binding. '
-                                    'Resume to verify absence, inspect restore candidates, or explicitly retire/abandon it.')
         tabs_schema = next((tool.get('inputSchema',{}) for tool in self.catalog['catalog']['tools'] if tool.get('name')=='tabs'), {})
         actions = tabs_schema.get('properties',{}).get('action',{}).get('enum',[])
         expired = {r['groupId']:r for r in self.task_state.expired_recovery(info['pages'], info['groups'])}
@@ -783,6 +772,17 @@ class Bridge:
                 raise UpstreamError(hint + self.restored_binding_details(missing))
         if conflicts or (candidates and not claim):
             raise UpstreamError(f'Prior task tabs require ownership reconciliation: {conflicts}')
+        record = self.task_state.record
+        if (recovery is None and record.get('pages_session') == self.tool_session
+                and isinstance(info.get('targets'), list)):
+            physical = set(info['targets'])
+            groups = self.task_state.recorded_group_targets(record)
+            if any(p.get('groupId') in groups and physical.isdisjoint(groups[p['groupId']])
+                   for p in record['pages']):
+                # A replacement can already be marked mine. Persisting that inventory
+                # here would silently overwrite the original binding, even on a block.
+                raise UpstreamError('Original task targets disappeared; preserve the binding. '
+                                    'Resume to verify absence, inspect restore candidates, or explicitly retire/abandon it.')
         restored = None
         if 'reclaim_restored' in actions:
             unselected = [g for g in candidates if g not in expired
