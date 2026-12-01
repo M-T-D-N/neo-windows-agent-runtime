@@ -11,6 +11,8 @@ from workspace_storage.atomic import _file_lock
 from neo_tab_identity import credential_bearing_url, other_owner
 from neo_operation_boundary import OperationBoundary
 
+KEEP_PASSIVE_SCOPE = object()
+
 
 class TaskState:
     def __init__(self, root, *, output_root=None):
@@ -46,7 +48,8 @@ class TaskState:
                 self.record = fresh
         if self.record is None:
             fresh = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {
-                'schema_version': 1, 'task_id': task_id, 'session': None, 'pages': [], 'groups': [], 'retained': []}
+                'schema_version': 1, 'task_id': task_id, 'session': None, 'pages': [], 'groups': [], 'retained': [],
+                'passive_scope': {'revision': 0, 'pages': []}}
             self._validate_record(fresh, task_id)
             self.record = fresh
         return self.record
@@ -151,8 +154,19 @@ class TaskState:
         self._write_record(updated, consume_reset=True)
         self.record=updated
 
+    @staticmethod
+    def passive_pages(record):
+        """Only new readers/writers carry positive evidence across ledger revisions."""
+        scope = record.get('passive_scope')
+        if (isinstance(scope, dict) and type(scope.get('revision')) is int
+                and scope['revision'] == record.get('state_revision', 0)
+                and isinstance(scope.get('pages'), list)):
+            return scope['pages']
+        return None
+
     def _write_record(self, record=None, *, administrator_reset=False, consume_reset=False,
-                      retire_binding=False, expected_state=None, operation_guard=None, outputs_only=False):
+                      retire_binding=False, expected_state=None, operation_guard=None, outputs_only=False,
+                      passive_pages=KEEP_PASSIVE_SCOPE):
         if administrator_reset or retire_binding:
             if not isinstance(operation_guard,OperationBoundary):
                 raise ValueError('Task administration requires the profile exclusive operation boundary')
@@ -192,17 +206,25 @@ class TaskState:
             if type(revision) is not int or revision < 0:
                 raise ValueError('Invalid task revision; preserve current state')
             outputs = self._merge_outputs(disk, self.record, updated)
+            if passive_pages is KEEP_PASSIVE_SCOPE:
+                passive_pages = self.passive_pages(disk or updated)
+            if administrator_reset:
+                passive_pages = None
+            scope = None if passive_pages is None else dict(revision=revision+1, pages=passive_pages)
             if outputs_only:
                 # An output receipt cannot write a cached page binding back.
                 stored = dict(disk or updated, outputs=outputs, state_revision=revision+1)
+                stored['passive_scope'] = scope
                 atomic_write_json(target, stored, backup_count=0)
                 updated['outputs'] = outputs
                 if updated.get('state_revision',0) == revision:
                     updated['state_revision'] = revision+1
+                    updated['passive_scope'] = scope
                 return
             if expected_state is None and revision != updated.get('state_revision',0):
                 raise ValueError('Task scope changed in another connection; inspect current inventory')
             updated['outputs'] = outputs
+            updated['passive_scope'] = scope
             updated['state_revision'] = revision + 1
             atomic_write_json(target, updated, backup_count=0)
 
@@ -248,7 +270,7 @@ class TaskState:
                     if item.get('disposition') in ('parked', 'resumed')}
         return {group: item for group, item in receipts.items() if item['disposition'] == 'parked'}
 
-    def archive_group(self, record, group_id, target_ids, operation_guard, *, abandon=False):
+    def archive_group(self, record, group_id, target_ids, operation_guard, *, abandon=False, automatic=False):
         """Archive only the approved prior binding in the same CAS transaction."""
         archived = {}
         updated = dict(record)
@@ -268,13 +290,24 @@ class TaskState:
         receipt = dict(id=receipt_id, groupId=group_id, targetIds=sorted(target_ids),
                        revision=record.get('state_revision', 0), removed=archived,
                        session=record.get('session'), pages_session=record.get('pages_session'))
-        if abandon:
+        if automatic:
+            receipt['disposition'] = 'auto_retired'
+        elif abandon:
             receipt['disposition'] = 'abandoned'
         # Legacy bridges already refuse to write a schema they cannot read.
         # Only a ledger with an explicit retirement moves to the new schema.
         updated.update(schema_version=record['schema_version'] if record['schema_version'] == 3 else 2, retirement_id=receipt_id,
                        retired_bindings=[*record.get('retired_bindings', []), receipt])
-        self._write_record(updated, retire_binding=True, expected_state=record, operation_guard=operation_guard)
+        passive = self.passive_pages(record)
+        if passive is not None:
+            passive = [p for p in passive if p['targetId'] not in target_ids]
+        elif not automatic and not any(updated.get(k) for k in
+                ('pages', 'prior_bindings', 'retained', 'review_required', 'used_tabs')) and not self.parked_groups(updated):
+            # An explicit fresh start covers the last binding. Only future,
+            # independently observed page creations can enter this empty scope.
+            passive = []
+        self._write_record(updated, retire_binding=True, expected_state=record, operation_guard=operation_guard,
+                           passive_pages=passive)
         return updated['state_revision']
 
     def resume_parked_group(self, record, group_id, target_ids, operation_guard):

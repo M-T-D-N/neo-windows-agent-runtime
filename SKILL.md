@@ -27,6 +27,8 @@ or change permissions.
 4. On session replacement, reconcile physical targets and task records. Preserve
    ambiguous/other-owned tabs. Do not work around an ownership conflict by opening
    duplicate tabs or claiming another active owner.
+   Start with plain `resume`. If it returns `autoRetiredGroupId`, the old
+   read-only binding was archived. List tabs for a new receipt and continue.
    When the user explicitly gives up an exact prior binding, use the latest
    revision, group and complete target IDs from `begin` with `workspace_cleanup
    abandon`. Leave replacement tabs in that group open. After success, use

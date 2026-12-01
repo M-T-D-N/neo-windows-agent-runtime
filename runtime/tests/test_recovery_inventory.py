@@ -459,6 +459,109 @@ class RetireMissingGroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(stale_output[-1]['result'].get('isError'))
         self.assertEqual(self.pages[:-1], visible_pages)
 
+    def prepare_passive_scope(self):
+        self.setup_task()
+        old = self.saved['pages'][0]
+        self.saved.update(retained=[], review_required=[],
+                          passive_scope=dict(revision=73, pages=[dict(old)]))
+        self.path.write_text(json.dumps(self.saved), encoding='utf-8')
+        self.groups.append(dict(id='old-group'))
+        self.pages.append(dict(old, targetId='replacement', tabId=41, pageId=41, windowId=30,
+                               url='chrome://newtab/', ownership='user', ownerAgentId=None))
+
+    async def test_plain_resume_auto_retires_one_scoped_binding_without_browser_dispatch(self):
+        self.prepare_passive_scope()
+        before = copy.deepcopy((self.pages, self.groups))
+        actor, out = self.connect()
+        queued_bridge, queued_out = self.connect()
+        queued = queued_bridge.handle(self.tabs_request('new', url='https://example.com/queued'))
+        await actor.handle(self.cleanup_request('resume'))
+        value = out[-1]['result']['structuredContent']
+        self.assertEqual(value.get('autoRetiredGroupId'), 'old-group', value)
+        self.assertTrue(value['freshInventoryRequired'])
+        self.assertFalse(value['requestedActionExecuted'])
+        self.assertEqual(self.inventory_reads, 2)
+        self.assertFalse(any(name == 'tabs' for name, _ in self.calls))
+        self.assertEqual((self.pages, self.groups), before)
+        record = json.loads(self.path.read_bytes())
+        self.assertEqual(record['pages'], [self.saved['pages'][1]])
+        self.assertEqual(record['retired_bindings'][-1]['disposition'], 'auto_retired')
+        self.assertEqual(record['outputs'], self.saved['outputs'])
+        await queued
+        self.assertIn('predates task retirement', json.dumps(queued_out[-1]))
+
+    async def test_auto_resume_preserves_unproven_protected_and_unstable_bindings(self):
+        for case in ('legacy', 'legacy-writer', 'same-url', 'retained', 'review', 'deferred', 'tab-id',
+                     'unknown-owner', 'hidden-target', 'revision-drift', 'inventory-drift', 'lost-session'):
+            with self.subTest(case=case):
+                self.prepare_passive_scope()
+                old = self.saved['pages'][0]
+                if case == 'legacy':
+                    self.saved.pop('passive_scope')
+                if case == 'legacy-writer':
+                    self.saved['state_revision'] += 1
+                if case == 'same-url':
+                    self.pages[-1]['url'] = old['url']
+                if case == 'retained':
+                    self.saved['retained'] = [[['older-session', old['targetId'], old['url']], 'Unsaved draft']]
+                if case == 'review':
+                    self.saved['review_required'] = [['older-session', old['targetId'], old['url']]]
+                if case == 'deferred':
+                    self.saved['used_tabs'][0]['deferred'] = {'condition':'pending'}
+                if case == 'tab-id':
+                    self.pages[-1]['tabId'] = old['tabId']
+                if case == 'unknown-owner':
+                    self.pages[-1]['ownership'] = 'other-agent'
+                if case == 'hidden-target':
+                    self.native_only.append(dict(targetId=old['targetId'], type='page', url=old['url']))
+                if case == 'revision-drift':
+                    self.change_revision_during_proof = True
+                if case == 'inventory-drift':
+                    def drift(read, data):
+                        if read == 2:
+                            data['targets'].append(dict(targetId='new-worker', type='worker', url=''))
+                    self.inventory_transform = drift
+                self.path.write_text(json.dumps(self.saved), encoding='utf-8')
+                actor, out = self.connect()
+                if case == 'lost-session':
+                    actor.guard_endpoint = AsyncMock(return_value=False)
+                await actor.handle(self.cleanup_request('resume'))
+                result = out[-1]['result']['structuredContent']
+                self.assertEqual(result.get('decision'), 'block', result)
+                stored = json.loads(self.path.read_bytes())
+                self.assertEqual(stored['pages'], self.saved['pages'])
+                self.assertFalse(stored.get('retired_bindings'))
+                self.assertFalse(any(name == 'tabs' for name, _ in self.calls))
+
+    async def test_risky_dispatch_invalidates_passive_proof_before_response_loss(self):
+        self.prepare_passive_scope()
+        old = self.saved['pages'][0]
+        self.pages[-1] = dict(old, pageId=41, windowId=30, ownership='mine')
+        self.saved['pages_session'] = self.saved['session']
+        self.saved['passive_scope']['pages'][0]['windowId'] = 30
+        self.path.write_text(json.dumps(self.saved), encoding='utf-8')
+        actor, out = self.connect()
+        original_post = actor.post
+        dispatched = []
+        async def lose_response(message, **kwargs):
+            if message.get('params', {}).get('name') == 'act':
+                dispatched.append(message['id'])
+                on_disk = json.loads(self.path.read_bytes())
+                self.assertIsNone(TaskState.passive_pages(on_disk))
+                raise httpx.ReadTimeout('test lost response')
+            return await original_post(message, **kwargs)
+        actor.post = lose_response
+        await actor.handle(dict(id=99, method='tools/call', params=dict(name='act',
+                                arguments=dict(kind='click', page=41, ref='e1'))))
+        self.assertEqual(dispatched, [99])
+        self.assertIn('OUTCOME_UNKNOWN', json.dumps(out[-1]))
+        self.pages[-1] = dict(old, targetId='replacement', tabId=41, pageId=41, windowId=30,
+                              url='chrome://newtab/', ownership='user', ownerAgentId=None)
+        reconnected, replies = self.connect()
+        await reconnected.handle(self.cleanup_request('resume'))
+        self.assertEqual(replies[-1]['result']['structuredContent'].get('decision'), 'block')
+        self.assertFalse(json.loads(self.path.read_bytes()).get('retired_bindings'))
+
     async def test_abandon_leaves_replacement_members_in_their_existing_group(self):
         self.setup_task()
         old = self.saved['pages'][0]

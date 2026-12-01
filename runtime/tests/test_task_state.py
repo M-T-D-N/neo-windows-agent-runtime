@@ -347,7 +347,8 @@ class ReconciliationTests(unittest.IsolatedAsyncioTestCase):
             temporary=dict(page('temporary','restored','mine','about:blank'),pageId=9)
             bridge.inventory=AsyncMock(side_effect=[dict(pages=[restored],groups=[group]),dict(pages=[restored,temporary],groups=[group]),dict(pages=[restored],groups=[group])])
             bridge.internal_tool=AsyncMock(return_value={})
-            with patch('neo_mcp_bridge.time.monotonic',side_effect=[0,6]):
+            with patch('neo_mcp_bridge.time') as clock:
+                clock.monotonic.side_effect = [0,6]
                 with self.assertRaisesRegex(UpstreamError,'not adopted'):
                     await bridge.prepare_task(recovery=dict(prior_group_id='original',group_id='restored',
                         pages=[dict(targetId='new',url=restored['url'])],

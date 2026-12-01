@@ -500,7 +500,7 @@ class Bridge:
                 'recoveryPages': [{'targetId': target, 'url': url} for target, url in recovery_pages.items()],
                 'notice': 'Observation is not ownership or recovery approval. Resume rechecks every current alias, URL and owner.'}
 
-    async def verify_retirement_absence(self, record, selection, *, abandon=False, observation_session=None):
+    async def verify_retirement_absence(self, record, selection, *, abandon=False, automatic=False, observation_session=None):
         """Use full native inventory, including targets hidden from the SDK."""
         observed = await self.internal_tool('run', {'code':
             'return {tabs:(await browser.cdp("Browser.getTabs",{includeHidden:true})).tabs, '
@@ -574,7 +574,7 @@ class Bridge:
             raise UpstreamError('Recorded group, target, or possible restored page still exists; preserve the binding')
         remaining_owners = {}
         if old_group in groups_by_id:
-            if not abandon:
+            if not (abandon or automatic):
                 raise UpstreamError('Recorded group still exists. For an explicitly authorized fresh start, '
                                     'use abandon to check the original tab IDs and preserve all current tabs.')
             # A surviving group is a container. Its new members must remain outside
@@ -603,7 +603,7 @@ class Bridge:
                for row in targets):
             raise UpstreamError('Unmapped browser target may be a restoring tab; preserve the recorded binding')
         counts = {'nativeTabs': len(physical), 'nativeTargets': len(ids), 'nativeGroups': len(group_ids)}
-        if abandon:
+        if abandon or automatic:
             counts['liveGroupPreserved'] = old_group in groups_by_id
         fingerprint = (
             remaining_owners,
@@ -614,18 +614,18 @@ class Bridge:
             {t['targetId']: tuple(t.get(key) for key in identity_keys) for t in tabs})
         return counts, fingerprint
 
-    async def stable_retirement_evidence(self, baseline, selection, *, abandon=False, assessment=False):
+    async def stable_retirement_evidence(self, baseline, selection, *, abandon=False, assessment=False, automatic=False):
         if not self.task_state or not self.tool_session:
             raise UpstreamError('Retirement requires a durable task and an existing Neo session')
         if not assessment:
             await self.ensure_ready(allow_start=False)
-        observation_session = self.tool_session if assessment or abandon else None
+        observation_session = self.tool_session if assessment or abandon or automatic else None
         _, first = await self.verify_retirement_absence(
-            baseline, selection, abandon=abandon, observation_session=observation_session)
+            baseline, selection, abandon=abandon, automatic=automatic, observation_session=observation_session)
         if await self.guard_endpoint() is False:
             raise UpstreamError('Browser became unavailable during retirement; preserve the recorded binding')
         evidence, latest = await self.verify_retirement_absence(
-            baseline, selection, abandon=abandon, observation_session=observation_session)
+            baseline, selection, abandon=abandon, automatic=automatic, observation_session=observation_session)
         if first != latest:
             raise UpstreamError('Browser inventory changed during retirement; preserve the recorded binding')
         return evidence
@@ -712,13 +712,55 @@ class Bridge:
                   'and recorded targets. Leave the replacement tabs open. '
                   'read-only restored candidates: ' + json.dumps(missing))
 
-    async def prepare_task(self, *, claim=True, recovery=None, allow_expired=False):
+    async def auto_retire_passive_group(self, info, operation_guard):
+        record = self.task_state.read_record()
+        if not isinstance(info.get('targets'), list):
+            return
+        physical = set(info['targets'])
+        by_group = self.task_state.recorded_group_targets(record)
+        missing = [g for g, targets in by_group.items() if physical.isdisjoint(targets)
+                   and any(p.get('groupId') == g for p in record['pages'])]
+        if not missing:
+            return
+        passive = self.task_state.passive_pages(record)
+        for group in sorted(missing):
+            targets = by_group[group]
+            prior = [p for p in record['pages'] + record.get('prior_bindings', []) if p.get('groupId') == group]
+            if (not passive or not all(any(all(proof.get(k) == page.get(k) for k in
+                    ('targetId', 'tabId', 'windowId', 'groupId', 'url')) for proof in passive) for page in prior)
+                    or any(key[1] in targets for key, _ in record.get('retained', []))
+                    or any(key[1] in targets for key in record.get('review_required', []))
+                    or any(p.get('deferred') and p.get('targetId') in targets for p in record.get('used_tabs', []))):
+                continue
+            selection = dict(group_id=group, revision=record['state_revision'], target_ids=targets)
+            baseline = self.task_state.retirement_record(group, selection['revision'], targets)
+            if baseline != record:
+                raise UpstreamError('Task changed before automatic resume; inspect the current binding')
+            evidence = await self.stable_retirement_evidence(record, selection, automatic=True)
+            revision = self.task_state.archive_group(record, group, set(targets), operation_guard, automatic=True)
+            self.bind_task(self.task_state.task_id)
+            return dict(autoRetiredGroupId=group, stateRevision=revision, absenceVerified=evidence,
+                        freshInventoryRequired=True, browserTabsChanged=False, requestedActionExecuted=False,
+                        nextStep='List tabs now and use the new receipt. Resume any remaining recorded groups before new work.')
+        # A zero-candidate resume in the same session can otherwise fall through
+        # to save([]), silently forgetting an unclassified or protected binding.
+        for group in missing:
+            if (record.get('pages_session') == self.tool_session
+                    and not any(p.get('groupId') == group for p in info['pages'])):
+                raise UpstreamError('Prior group lacks confirmed read-only work or has pending review; '
+                                    'preserve the binding. Inspect restore candidates or explicitly retire/abandon it.')
+
+    async def prepare_task(self, *, claim=True, recovery=None, allow_expired=False, auto_guard=None):
         if not self.task_state:
             return
         if not self.task_state.task_id:
             raise UpstreamError('Bind the actual task UUID with workspace_cleanup begin before browser work')
         info = await self.inventory()
         self.task_state.checkpoint_session(self.tool_session)
+        if auto_guard is not None and recovery is None:
+            retired = await self.auto_retire_passive_group(info, auto_guard)
+            if retired:
+                return retired
         tabs_schema = next((tool.get('inputSchema',{}) for tool in self.catalog['catalog']['tools'] if tool.get('name')=='tabs'), {})
         actions = tabs_schema.get('properties',{}).get('action',{}).get('enum',[])
         expired = {r['groupId']:r for r in self.task_state.expired_recovery(info['pages'], info['groups'])}
@@ -749,6 +791,8 @@ class Bridge:
             if recovery is not None and recovery['group_id'] in candidates:
                 restored = self.task_state.restored_recovery(recovery, info['pages'], info['groups'])
         native_recoveries = []
+        if candidates and self.task_state.passive_pages(self.task_state.record) is not None:
+            self.task_state._write_record(passive_pages=None)
         for group_id in candidates:
             if (recovery is None and 'reclaim_restored' not in actions and not any(
                     p.get('targetId') in {q.get('targetId') for q in self.task_state.record.get('pages', [])}
@@ -834,6 +878,7 @@ class Bridge:
                 raise UpstreamError('Selected group recovery remains unverified; preserve prior bindings')
         self.task_state.save(self.tool_session, info['pages'], info['groups'], native_targets=info.get('targets'), recovery=recovery, native_recoveries=native_recoveries)
         self.task_prepared = True
+        return info
 
     async def remember_task(self, *, info=None):
         if self.task_state and self.task_state.task_id:
@@ -849,6 +894,22 @@ class Bridge:
             self.task_state.record['review_required'] = list(self.cleanup.review_required)
             self.task_state.record['used_tabs'] = list(self.cleanup.used.values())
             self.task_state.save(self.tool_session, info['pages'], info['groups'], self.cleanup.retained.items(), native_targets=info.get('targets'))
+            return info
+
+    def confirm_passive_scope(self, name, args, prior, before, after):
+        if prior is None or not before or not after:
+            return
+        if name == 'name_session':
+            self.task_state._write_record(passive_pages=prior)
+        elif name == 'tabs' and args.get('action') == 'new':
+            created = [p for p in self.task_state.record['pages'] if p['targetId'] not in before['targets']]
+            if (len(created) == 1 and created[0].get('groupId')
+                    and created[0]['url'] == (args.get('url') or 'about:blank')):
+                self.task_state._write_record(passive_pages=[*prior, created[0]])
+        elif name == 'tabs' and args.get('action') == 'close':
+            closed = {p['targetId'] for p in before['pages'] if p.get('pageId') == args.get('page')}
+            if len(closed) == 1 and closed.isdisjoint(after['targets']):
+                self.task_state._write_record(passive_pages=[p for p in prior if p['targetId'] not in closed])
 
     async def start_runtime(self):
         # The launcher verifies publisher/profile and serializes concurrent starts.
@@ -1158,7 +1219,7 @@ class Bridge:
                     action = (message.get('params') or {}).get('arguments', {}).get('action')
                     async with self.tool_lock, self.browser_operation(
                             local_only=action in ('begin','outputs'),
-                            exclusive=action in ('retire','abandon','unpark_recovery')) as guard:
+                            exclusive=action in ('resume','retire','abandon','unpark_recovery')) as guard:
                         if (arrival_endpoint_epoch != self.endpoint_epoch and
                                 (message.get('params') or {}).get('arguments',{}).get('action') not in ('begin','outputs')):
                             raise UpstreamError('Cleanup was queued before browser replacement; use current tab inventory')
@@ -1250,7 +1311,7 @@ class Bridge:
                         # Inventory observes conflicts without claiming groups or
                         # replacing the saved task's previous physical bindings.
                         if not observation_only:
-                            await self.prepare_task()
+                            before = await self.prepare_task()
                             if self.task_state and self.task_state.parked_groups(self.task_state.record):
                                 raise UpstreamError('A legacy parked binding must return to recovery before browser mutations')
                         request, headers = self.tool_request(message)
@@ -1258,7 +1319,9 @@ class Bridge:
                             # Advance durable state before a mutation-capable
                             # dispatch. Administrator close-all CAS must detect
                             # new work even if it later returns to the same tabs.
-                            self.task_state._write_record()
+                            prior_passive = self.task_state.passive_pages(self.task_state.record)
+                            dispatch_session = self.tool_session
+                            self.task_state._write_record(passive_pages=None)
                         sent = True
                         existing_outputs, baseline_error = None, None
                         if self.task_state:
@@ -1308,7 +1371,10 @@ class Bridge:
                                 self.task_state.save(self.tool_session, [], [])
                         if not observation_only and not clean_close and result and 'result' in result:
                             try:
-                                await self.remember_task()
+                                after = await self.remember_task()
+                                if (self.task_state and prior_passive is not None and not upstream.get('isError')
+                                        and 'error' not in result and self.tool_session == dispatch_session):
+                                    self.confirm_passive_scope(params.get('name'), args, prior_passive, before, after)
                             except Exception as error:
                                 # The original tool did return. A bookkeeping
                                 # failure must never make its action replayable.
@@ -1451,7 +1517,11 @@ class Bridge:
                 self.task_state.mark_execution(self.execution_id)
             await self.ensure_ready()
             self.task_prepared = False
-            await self.prepare_task(recovery=args.get('recovery'), allow_expired=True)
+            prepared = await self.prepare_task(recovery=args.get('recovery'), allow_expired=True,
+                                               auto_guard=operation_guard)
+            if prepared and 'autoRetiredGroupId' in prepared:
+                return {'jsonrpc':'2.0', 'id':message['id'], 'result':{
+                    'structuredContent':prepared, 'content':[{'type':'text','text':json.dumps(prepared)}]}}
             args = dict(args, action='check')
         if args.get("action") not in ("check", "retain", "release", "use", "defer"):
             raise ValueError("Unsupported cleanup action")

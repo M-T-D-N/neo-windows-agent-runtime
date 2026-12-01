@@ -137,6 +137,20 @@ and use the current page IDs. The bridge rejects queued requests from before
 the replacement. Local tool discovery and the passive event stream never
 perform the repair.
 
+Plain `workspace_cleanup resume` can archive one stale read-only binding without
+operator input. Both Codex and AGY return `autoRetiredGroupId` when this happens.
+The bridge must have witnessed the new tab and tracked its physical identity
+through fixed read-only tools. Two complete inventories in the same live session
+must agree that every original tab and target is gone, with no possible same-URL
+restore anywhere. Verified replacement tabs keep their group, contents and owners.
+Use a fresh tab list and its receipt, then resume any remaining groups.
+
+Legacy records have no such proof. A possibly editing tool (including arbitrary
+`run` or `evaluate`), a lost response, retained or deferred work, or inconsistent
+ownership keeps the explicit recovery path. A fresh start on the last binding
+can establish evidence for future read-only tabs. The bridge never retries an
+old upload, save or send as part of resume.
+
 A `resume` response with zero restored candidates means that the group could
 not be matched. Use `workspace_cleanup assess_retirement` with the same
 `task_id` and exact old `group_id` from `begin`. Call `tabs action=list` separately
