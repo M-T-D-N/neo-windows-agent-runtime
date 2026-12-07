@@ -5,6 +5,72 @@ BrowserOS neo. The qualified combination is **BrowserOS neo 0.52.1.1**
 (Chromium 155.0.8318.26) and the protected **Claw Server 0.0.65**.
 Current-PC isolated qualification covers this version pair. Other-PC testing is deferred.
 
+## Independent work in a shared browser
+
+An application can authorize Codex and AGY to work on a second document while an
+earlier draft stays open in the same session. The bridge binds each work item to
+its issued physical tab. Reopening the same item verifies and reuses that tab.
+Closing an item checks that its tab disappeared. Other tabs in the group keep
+their owner, content and group placement.
+
+For an existing application, register its private ledger under
+`work_item_authorities.applications` in the installation's local runtime plan.
+Each entry declares `kind: "intent_v1"`, `clients`, an absolute `data_root`,
+a `sites` map of site names to exact HTTPS origins, and permitted `operations`.
+Register one issuing application and ledger directory per site and operation.
+Codex and AGY use the same stable work item ID. Conflicting directories
+stop the request before a tab opens. The installation owner controls these grants.
+
+The issuing application writes one private `<work_item_id>.json` file. For
+example, for `0123456789abcdef0123.cms.save` it records `schema_version: 1`,
+the identical `work_item_id`, `state: "ready"`, the intended account and
+`input_version`, exact HTTPS `urls`, and approved `participants` entries
+with `client` and the real `task_id`. Before writing, the application records an
+`attempt` with a 32-character lowercase hex `id`, `site`, `mode`,
+`input_version`, `result: "unknown"` and the authorized `request_ref`.
+Update the ledger atomically while holding the first byte of its sibling
+`.<work_item_id>.operation.lock`, matching the bridge. Keep the private ledger
+and sibling `.neo-*.json` dispatch receipts through restarts and upgrades.
+
+Before the first submission the application also records a `submission_guard`.
+It pins the reserved `attempt_id`, `operation`, `input_version`, exact document
+`url`, button `selector` and exact accessible `label`. Its `account` and each
+entry in `inputs` specify a unique CSS `selector`, a `source` of `text` or
+`value`, and a lowercase SHA-256 of the approved UTF-8 string. Use the
+expected account identity and the application's approved payload to compute
+those hashes. Include every field relevant to the submission, including the
+document ID when several documents share a URL. The browser verifies these
+fields on the issued page before dispatch. An application must supply its own
+trusted checks for the site it integrates.
+
+In the bound conversation call `workspace_cleanup begin`, list tabs, and call
+`workspace_work_item open` with the real task ID, work item ID, allowed origins,
+unique step ID and current inventory receipt when supplied. Use the returned
+page for reading. Use the work item's `navigate`, `fill`, `upload` and
+`submit` actions for changes. The final submit step ID is the application's
+reserved attempt ID. A successful click confirms dispatch. Verify the result
+at the service before closing the tab. If the response is lost, check
+`status` and the service receipt. A second conversation or client cannot dispatch the same
+registered submission again with a new attempt ID. Keep an unresolved page
+for verification. Once the issuing application independently reads the result
+back from the service, it can record a `receipt` containing the same `work_item_id` and original
+`attempt_id`, `outcome: "applied"`, `account`, `input_version`, `resource_id`
+and `observation_ref`. Closing then consumes that confirmation and closes only
+the issued tab. The submission receipt remains in the ledger.
+If someone edits that tab after submission, it stays open to preserve their
+changes. Use the work item for subsequent actions on its tab. Ordinary reads
+and work on other tabs can continue.
+The bridge sends at most one registered submission while its outcome is
+pending or confirmed. A final control that requires a trusted physical click
+needs a site-specific integration. Check the service before taking any further
+action if a page ignores activation. Retrying a different click could submit twice.
+
+For a service you control, validate the account, document and approved input
+version when applying the write. Store its result under the stable business
+operation ID in the same transaction. This lets a client read the original
+result after a lost reply. On a third-party site, use its authoritative
+readback where available and retain the pending tab if the outcome is unclear.
+
 ## Unattended operation
 
 The stdio bridge omits the two in-browser human-help tools for Codex and AGY.

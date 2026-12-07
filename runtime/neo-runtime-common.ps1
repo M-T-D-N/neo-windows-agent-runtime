@@ -33,31 +33,40 @@ function Test-NeoStableArgument {
     }
     return $true
 }
+function Get-NeoBrowserCommandKind {
+    param([string]$CommandLine,[string]$Profile,[string]$RecordedExecutable)
+    # Keep the original command for Windows parsing; only ignore final delimiters
+    # when testing the raw boundary.
+    if(-not $CommandLine -or -not(Test-NeoStableArgument ($CommandLine.TrimEnd([char[]]" `t")))){return 'Unknown'}
+    $arguments=@(Get-NeoCommandLineArguments $CommandLine)
+    if(-not $arguments.Count -or @($arguments | Where-Object {-not(Test-NeoStableArgument $_)}).Count){return 'Unknown'}
+    if($RecordedExecutable){
+        # A saved command has no live ExecutablePath to corroborate argv[0].
+        # CommandLineToArgvW also accepts unterminated quotes; our launcher never emits them.
+        if(-not [string]::Equals($arguments[0],$RecordedExecutable,[StringComparison]::OrdinalIgnoreCase) -or
+            $CommandLine.Contains([char]0) -or ([regex]::Matches($CommandLine,'(?<!\\)(?:\\\\)*"').Count % 2)){return 'Unknown'}
+    }
+    $arguments=@($arguments | Select-Object -Skip 1)
+    if(@($arguments | Where-Object {$_ -eq '--' -or $_ -match '^(?:--|-|/)single-argument(?:=|$)'}).Count){return 'Unknown'}
+    $profiles=@($arguments | Where-Object {$_ -match '^(?:--|-|/)user-data-dir(?:=|$)'})
+    $types=@($arguments | Where-Object {$_ -match '^(?:--|-|/)type(?:=|$)'})
+    if($types.Count -eq 1 -and $types[0].StartsWith('--type=',[StringComparison]::Ordinal) -and $types[0].Length -gt 7){return 'Child'}
+    # Count every recognized spelling, but only the launcher's canonical switch qualifies.
+    if($types.Count -or $profiles.Count -ne 1 -or -not $profiles[0].StartsWith('--user-data-dir=',[StringComparison]::Ordinal)){return 'Unknown'}
+    $value=$profiles[0].Substring(16).Replace('/','\')
+    $expected=$Profile.Replace('/','\')
+    if($RecordedExecutable -and -not [string]::Equals($value,$expected,[StringComparison]::OrdinalIgnoreCase)){return 'Unknown'}
+    if($value -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)' -or [IO.Path]::GetFullPath($value) -ne [IO.Path]::GetFullPath($expected)){return 'Unknown'}
+    return 'Root'
+}
 function Get-NeoDedicatedBrowser {
     param([string]$Executable,[string]$Profile)
     $found=@()
-    $unknown='Unqualified Neo browser root is already running; preserve existing processes'
     foreach($process in @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'")){
         if($process.ExecutablePath -ne $Executable){continue}
-        $raw=$process.CommandLine
-        # Only the raw boundary check tolerates trailing delimiters. Parse the
-        # original string, so an unmatched quote cannot hide argument whitespace.
-        $rawEdges=$raw
-        if($raw){$rawEdges=$raw.TrimEnd([char[]]" `t")}
-        if(-not(Test-NeoStableArgument $rawEdges)){throw $unknown}
-        $arguments=@(Get-NeoCommandLineArguments $raw)
-        if(@($arguments | Where-Object {-not(Test-NeoStableArgument $_)}).Count){throw $unknown}
-        $arguments=@($arguments | Select-Object -Skip 1)
-        if(@($arguments | Where-Object {$_ -eq '--' -or $_ -match '^(?:--|-|/)single-argument(?:=|$)'}).Count){throw $unknown}
-        $profiles=@($arguments | Where-Object {$_ -match '^(?:--|-|/)user-data-dir(?:=|$)'})
-        $types=@($arguments | Where-Object {$_ -match '^(?:--|-|/)type(?:=|$)'})
-        if($types.Count -eq 1 -and $types[0].StartsWith('--type=',[StringComparison]::Ordinal) -and $types[0].Length -gt 7){continue}
-        # Count every recognized alias/casing; only our canonical one-switch
-        # spelling qualifies. Noncanonical input is preserved, never adopted.
-        if($types.Count -or $profiles.Count -ne 1 -or -not $profiles[0].StartsWith('--user-data-dir=',[StringComparison]::Ordinal)){throw $unknown}
-        $value=$profiles[0].Substring(16).Replace('/','\')
-        if($value -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)' -or [IO.Path]::GetFullPath($value) -ne [IO.Path]::GetFullPath($Profile.Replace('/','\'))){throw $unknown}
-        $found+=$process
+        $kind=Get-NeoBrowserCommandKind -CommandLine $process.CommandLine -Profile $Profile
+        if($kind -eq 'Unknown'){throw 'Unqualified Neo browser root is already running; preserve existing processes'}
+        if($kind -eq 'Root'){$found+=$process}
     }
     $found
 }

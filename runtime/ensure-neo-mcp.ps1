@@ -98,8 +98,9 @@ function Stop-OrphanedManagedServer {
     if($holder){throw 'Managed server parent PID was recycled; preserve the server with uncertain parentage'}
     # A completed version switch has no child to stop; its older launch record
     # must not block a new browser. Validate before any actual orphan mutation.
-    $expectedBrowser='"'+$browserExe+'" --user-data-dir='+$profile+' '
-    if(-not $launch.CommandLine.StartsWith($expectedBrowser)){throw 'Recorded browser identity is invalid'}
+    if((Get-NeoBrowserCommandKind -CommandLine $launch.CommandLine -Profile $profile -RecordedExecutable $browserExe) -ne 'Root'){
+        throw 'Recorded browser identity is invalid'
+    }
     if($servers.Count -ne 1){throw 'Ambiguous managed server identity'}
     $server=$servers[0]
     if((Get-FileHash -LiteralPath $serverExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $override.sha256){throw 'Orphan server binary identity mismatch'}

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "server_sha256": "b971b183953a5effeb4dcc396ecbe1a1f0f3f3fbfa25db3353e88d6f09fa1525",
+  "server_sha256": "6164db80634dfc870d70baca759d265fc852783f4e5d396834e415ad2d683f09",
   "initialize": {
     "protocolVersion": "2025-06-18",
     "capabilities": {
@@ -138,6 +138,357 @@
         },
         "annotations": {
           "openWorldHint": true
+        }
+      },
+      {
+        "name": "workspace_bound_page_v2",
+        "description": "Opt-in Workspace host capability v2. open issues a new inert page alongside ordinary tabs; an existing owner group may be reused without claiming its members. bind is read-only and requires an exact native-issued owned receipt, targetId/tabId/groupId/url. It returns a process/session/epoch-bound binding. navigate (HTTPS only), click/fill/upload by exactly one CSS selector, and close require that complete binding. No arbitrary script, keys, global or cross-tab actions. On failure or redirect never retry a mutation automatically; observe and reconcile. Legacy mutations of registered physical pages are refused. click submission=true requires submitGuard with exact URL/button/account/input SHA-256 facts, validated by one fixed isolated function whose final synchronous reread immediately activates that same supported visible enabled DOM button; typed submission sends no coordinate/focus input and has no trusted-click fallback. Sites requiring trusted input are unsupported; it records only pre-click edit revision, and service save proof is separate. close preserves unsubmitted or subsequent edits and lost observer evidence. This is physical target confinement, not site approval or an exactly-once submission protocol.",
+        "inputSchema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": {
+            "not": {}
+          },
+          "properties": {
+            "action": {
+              "enum": [
+                "open",
+                "bind",
+                "navigate",
+                "click",
+                "fill",
+                "upload",
+                "close"
+              ],
+              "type": "string"
+            },
+            "binding": {
+              "additionalProperties": {
+                "not": {}
+              },
+              "properties": {
+                "epoch": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "groupId": {
+                  "type": "string"
+                },
+                "owner": {
+                  "type": "string"
+                },
+                "page": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "serverGeneration": {
+                  "type": "string"
+                },
+                "session": {
+                  "type": "string"
+                },
+                "tabId": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "targetId": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "page",
+                "targetId",
+                "tabId",
+                "groupId",
+                "url",
+                "serverGeneration",
+                "session",
+                "owner",
+                "epoch"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "expected": {
+              "additionalProperties": {
+                "not": {}
+              },
+              "properties": {
+                "groupId": {
+                  "type": "string"
+                },
+                "tabId": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "targetId": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "targetId",
+                "tabId",
+                "groupId",
+                "url"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "files": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "page": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "protectedGroupIds": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "protectedTargetIds": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "selector": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session": {
+              "description": "Opaque session handle for this browser session. You receive one only if your client connects without its own transport session id: then the server returns it in every tool result's `_meta` under the key `com.browseros.neo/session` and as a line in the result text, and you pass it back as this `session` argument on every later call to stay in the same browser session. If you never see one, this argument does nothing for you, and your continuity across a remade connection is your tab group id instead: read it from tabs action=\"list\" and pass it as groupId on tabs action=\"new\". Omit this argument on your first call, and again if the server tells you this session was stopped or is no longer active; resending a dead handle will not revive it.",
+              "type": "string"
+            },
+            "submission": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "submitGuard": {
+              "additionalProperties": {
+                "not": {}
+              },
+              "properties": {
+                "account": {
+                  "additionalProperties": {
+                    "not": {}
+                  },
+                  "properties": {
+                    "selector": {
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "enum": [
+                        "text",
+                        "value"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "selector",
+                    "source",
+                    "sha256"
+                  ],
+                  "type": "object"
+                },
+                "inputs": {
+                  "items": {
+                    "additionalProperties": {
+                      "not": {}
+                    },
+                    "properties": {
+                      "selector": {
+                        "type": "string"
+                      },
+                      "sha256": {
+                        "type": "string"
+                      },
+                      "source": {
+                        "enum": [
+                          "text",
+                          "value"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "selector",
+                      "source",
+                      "sha256"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "selector": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url",
+                "selector",
+                "label",
+                "account",
+                "inputs"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        "outputSchema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "applied": {
+              "type": "boolean"
+            },
+            "binding": {
+              "additionalProperties": {
+                "not": {}
+              },
+              "properties": {
+                "epoch": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "groupId": {
+                  "type": "string"
+                },
+                "owner": {
+                  "type": "string"
+                },
+                "page": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "serverGeneration": {
+                  "type": "string"
+                },
+                "session": {
+                  "type": "string"
+                },
+                "tabId": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "targetId": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "page",
+                "targetId",
+                "tabId",
+                "groupId",
+                "url",
+                "serverGeneration",
+                "session",
+                "owner",
+                "epoch"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "capability": {
+              "type": "string"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "issuedFreshBlank": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "mutationMayHaveRun": {
+              "type": "boolean"
+            },
+            "recoveryEvidence": {},
+            "result": {},
+            "reusedOwnerGroup": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "applied",
+            "mutationMayHaveRun"
+          ],
+          "type": "object"
         }
       },
       {

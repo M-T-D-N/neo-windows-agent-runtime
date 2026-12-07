@@ -6,10 +6,13 @@ import unittest
 
 @unittest.skipUnless(sys.platform == "win32", "Windows launcher")
 class OrphanRecoveryTests(unittest.TestCase):
-    def check(self, mode):
+    def check(self, mode, command_line=None):
         source = Path(__file__).resolve().parents[1] / "ensure-neo-mcp.ps1"
         # Execute the production function with OS observations substituted.
         code = r"""
+$ErrorActionPreference='Stop'
+. (Join-Path '__ROOT__' 'neo-runtime-common.ps1')
+function Test-NeoEndpointIdentity {param($Endpoint) return $true} # Explicit transport-only fixture; identity has separate tests.
 $proxyPort=9010;$cdpPort=9111;$backendPort=9210
 $tree=[Management.Automation.Language.Parser]::ParseFile('__SOURCE__',[ref]$null,[ref]$null)
 $fn=$tree.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Stop-OrphanedManagedServer'},$true)
@@ -21,6 +24,9 @@ $script:stopped=$false;$script:changed=$false
 function Get-Browser { if('__MODE__' -eq 'live'){[pscustomobject]@{ProcessId=11}} }
 function Test-Path {return $true}
 function Get-Content {
+ if('__MODE__' -in @('command-valid','command-invalid')){
+     return ([pscustomobject]@{ProcessId=11;CommandLine='__LAUNCH__'} | ConvertTo-Json -Compress)
+ }
  if('__MODE__' -like 'recycled-*'){return '{"ProcessId":11,"CreationDate":"\/Date(1735689600000)\/","CommandLine":"\"D:\\owned\\chrome.exe\" --user-data-dir=D:\\owned\\profile "}'}
  if('__MODE__' -eq 'upgraded'){return '{"ProcessId":11,"CommandLine":"\"D:\\owned\\old-chrome.exe\" --user-data-dir=D:\\owned\\profile "}'}
  return '{"ProcessId":11,"CommandLine":"\"D:\\owned\\chrome.exe\" --user-data-dir=D:\\owned\\profile "}'
@@ -51,18 +57,37 @@ function Get-NetTCPConnection {
 }
 function Invoke-RestMethod { $script:stopped=$true }
 $noChild='__MODE__' -in @('upgraded','recycled-empty','recycled-unrelated')
-$recover='__MODE__' -eq 'valid'
+$recover='__MODE__' -in @('valid','command-valid')
 try {Stop-OrphanedManagedServer; if($noChild){if($script:stopped){exit 2}} elseif(-not $recover -or -not $script:stopped){exit 2}}
 catch {
  if($recover -or $noChild -or $script:stopped){Write-Output $_;exit 3}
+ if('__MODE__' -eq 'command-invalid' -and $_.Exception.Message -ne 'Recorded browser identity is invalid'){Write-Output $_;exit 4}
  if('__MODE__' -in @('recycled-no-command','recycled-no-path') -and $_.Exception.Message -notlike 'Managed server identity is incomplete*'){Write-Output $_;exit 4}
 }
 exit 0
-""".replace('__SOURCE__', str(source)).replace('__MODE__', mode)
-        result = subprocess.run(['powershell.exe', '-NoProfile', '-Command', code], capture_output=True, text=True, timeout=10)
+""".replace('__SOURCE__', str(source)).replace('__ROOT__', str(source.parent)).replace(
+            '__MODE__', mode).replace('__LAUNCH__', (command_line or '').replace("'", "''"))
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                                 '-Command', code], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_exact_orphan_is_shutdown(self): self.check('valid')
+
+    def test_recorded_windows_launch_identity(self):
+        exe = r'D:\owned\chrome.exe'
+        profile = r'--user-data-dir=D:\owned\profile'
+        for command in (f'{exe} {profile} --no-first-run', f'"{exe}" "{profile}"',
+                        f'{exe} --restart --user-data-dir="D:\\owned\\profile"'):
+            with self.subTest(command=command):
+                self.check('command-valid', command)
+        for command in (f'{exe}.other {profile}', f'{exe} {profile}-other',
+                        f'"{exe}" {profile} --user-data-dir=D:\\other',
+                        f'"{exe}" {profile} --type=utility',
+                        f'{exe} {profile} {profile}', f'{exe} {profile} /USER-DATA-DIR=other',
+                        f'{exe} -- {profile}', f'{exe} {profile} --type=renderer',
+                        f'{exe} "{profile}', f'{exe} {profile} --single-argument'):
+            with self.subTest(command=command):
+                self.check('command-invalid', command)
     def test_foreign_port_owner_is_preserved(self): self.check('foreign')
     def test_live_browser_is_preserved(self): self.check('live')
     def test_reused_pid_is_preserved(self): self.check('changed')

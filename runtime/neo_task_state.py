@@ -1,5 +1,6 @@
 """Durable task bindings; never infer ownership from a URL or group title alone."""
 import json
+from copy import deepcopy
 import re
 import stat
 import time
@@ -125,7 +126,10 @@ class TaskState:
             raise ValueError('Restored task evidence is unresolved; preserve original binding: ' + json.dumps(missing))
         # Only actual native mine ownership can create a binding. Keep enough
         # context to restore a group, never page contents or credentials.
-        mine = {p['targetId']: p for p in pages if p.get('ownership') == 'mine' and p.get('targetId')}
+        independent = {item['binding']['targetId'] for item in self.record.get('work_items', {}).values()
+                       if item.get('binding') and item.get('state') != 'closed'}
+        mine = {p['targetId']: p for p in pages if p.get('ownership') == 'mine' and
+                p.get('targetId') and p['targetId'] not in independent}
         keys = ('targetId', 'tabId', 'groupId', 'windowId', 'url')
         selected = [{k:p[k] for k in keys if k in p} for p in mine.values()]
         for page in selected:
@@ -240,6 +244,12 @@ class TaskState:
             raise ValueError('Persisted task record is missing; inspect it before continuing')
         self._validate_record(record, self.task_id)
         return record
+
+    def store_work_items(self, items):
+        """Keep the parent ledger and its revision CAS on the normal storage path."""
+        updated = dict(self.record, work_items=deepcopy(items))
+        self._write_record(updated)
+        self.record = updated
 
     @staticmethod
     def recorded_group_targets(record):

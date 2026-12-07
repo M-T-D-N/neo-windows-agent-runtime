@@ -76,6 +76,7 @@ from workspace_storage import atomic_write_text
 from neo_cleanup import CleanupPolicy, TOOL as CLEANUP_TOOL, TOOL_NAME as CLEANUP_TOOL_NAME, has_pending_cleanup
 from neo_task_state import TaskState
 from neo_tab_identity import credential_bearing_url, other_owner
+import neo_work_items
 from neo_transport import BrowserRecordStale, OwnedEndpointTransition
 
 
@@ -145,6 +146,18 @@ def record_bridge_exit(log_root, client, task_id, started_at, reason, active_too
 
 class UpstreamError(Exception):
     pass
+
+
+class PriorTaskConflict(UpstreamError):
+    """A live inventory blocked the requested action before dispatch."""
+
+    def __init__(self, conflicts):
+        super().__init__(f'Prior task tabs require ownership reconciliation: {conflicts}')
+        self.conflicts = conflicts
+
+    def diagnostics(self):
+        return {'code': 'NEO_PRIOR_TASK_CONFLICT', 'requestedActionExecuted': False,
+                'pendingReconciliationGroups': self.conflicts}
 
 
 class EndpointIdentityError(UpstreamError):
@@ -218,7 +231,7 @@ async def sse_messages(response: httpx.Response):
 class Bridge:
     def __init__(self, endpoint: str, emit: Callable[[dict], None], *, client=None,
                  starter=None, startup_seconds: float = 45, catalog=None, state_root=None, task_id=None,
-                 backend_resolver=None, endpoint_guard=None, browser_generation=None):
+                 backend_resolver=None, endpoint_guard=None, browser_generation=None, work_item_authorities=None):
         address = urlsplit(endpoint)
         if (address.scheme != "http" or address.hostname != "127.0.0.1"
                 or address.path != "/mcp" or address.username or address.password
@@ -255,8 +268,10 @@ class Bridge:
         self.reset_requires_begin = False
         self.reset_requires_inventory = False
         self.inventory_receipt = None
+        self.work_item_inventory_session = None
         self.catalog = catalog or json.loads((ROOT / 'official-tools.json').read_text(encoding='utf-8'))
         self.task_state = TaskState(state_root) if state_root else None
+        self.work_item_authorities = work_item_authorities or {}
         self.task_prepared = False
         self.execution_id = os.environ.get('WORKSPACE_NEO_EXECUTION_ID')
         if task_id and self.task_state:
@@ -476,6 +491,36 @@ class Bridge:
                     or value.get('absent') != missing or value.get('present') is not None):
                 raise UpstreamError('Native/SDK target inventory disagrees; preserve prior bindings')
         return dict(info, pages=[p for p in pages if not p.get('targetId') or p['targetId'] in targets])
+
+    async def work_item_rpc(self, arguments, session):
+        # Only the bridge constructs this native request. No caller-supplied
+        # session, page ID or raw browser instruction enters this path.
+        self.sequence += 1
+        call = {'jsonrpc':'2.0', 'id':f'neo-work-item-{self.sequence}', 'method':'tools/call',
+                'params':{'name':neo_work_items.NATIVE_TOOL, 'arguments':dict(arguments, session=session)}}
+        request, headers = self.tool_request(call)
+        reply = await self.post(request, headers=headers)
+        result = (reply or {}).get('result', {})
+        if (isinstance(result,dict) and result.get('isError') is True and
+                (result.get('_meta') or {}).get(SESSION_META_KEY) == session):
+            outcome = result.get('structuredContent') or {}
+            if outcome.get('capability') == neo_work_items.NATIVE_TOOL and outcome.get('mutationMayHaveRun') is False:
+                raise neo_work_items.NativeRejected(str(outcome.get('error') or 'Native pre-dispatch rejection'))
+            if outcome.get('capability') == neo_work_items.NATIVE_TOOL and outcome.get('mutationMayHaveRun') is True:
+                proof = outcome.get('recoveryEvidence')
+                if isinstance(proof,dict):
+                    allowed = ('targetId','tabId','groupId','serverGeneration','epoch','windowId')
+                    tab = proof.get('createdTab') or {}
+                    safe = {k:proof[k] for k in allowed if isinstance(proof.get(k),(int,str))}
+                    if isinstance(tab,dict):
+                        safe.update({k:tab[k] for k in allowed if isinstance(tab.get(k),(int,str))})
+                    if safe:
+                        raise neo_work_items.NativePartial(safe)
+        if (not isinstance(result, dict) or result.get('isError') or
+                result.get('_meta', {}).get(SESSION_META_KEY) != session or
+                not isinstance(result.get('structuredContent'),dict)):
+            raise UpstreamError('Native work item result unverified; inspect its durable status. Do not replay.')
+        return result['structuredContent']
 
     async def recovery_inventory(self, group_id):
         """Metadata only, including during conflicts; never reconcile or save bindings."""
@@ -770,7 +815,9 @@ class Bridge:
                 else:
                     hint = 'Explicit human designation required for groups with candidates; ' + hint
                 raise UpstreamError(hint + self.restored_binding_details(missing))
-        if conflicts or (candidates and not claim):
+        if conflicts:
+            raise PriorTaskConflict(conflicts)
+        if candidates and not claim:
             raise UpstreamError(f'Prior task tabs require ownership reconciliation: {conflicts}')
         record = self.task_state.record
         if (recovery is None and record.get('pages_session') == self.tool_session
@@ -1166,7 +1213,10 @@ class Bridge:
                     upstream_instructions = '\n\n'.join(
                         paragraph for paragraph in value.get('instructions', '').split('\n\n')
                         if not any(name in paragraph for name in DISABLED_HELP_TOOLS))
-                    value['instructions'] = RECONNECT_GUIDANCE + HOST_RECONNECT_GUIDANCE + CHAT_HELP_GUIDANCE + 'Workspace rules take precedence over the generic upstream tab advice below: resume prior recorded task tabs before opening any new tab. Reuse existing task tabs, and register actually reused business tabs with workspace_cleanup use/pageIds/reason; check mine plus registered physical targets at completion. Use/defer never grant close rights. ' + upstream_instructions
+                    work_guidance = ('For a separately authorized application work item, preserve prior drafts and use workspace_work_item open. '
+                                     'Reopen with its original ID, submit using the application reservation, and close only its issued tab. '
+                                     if neo_work_items.native_available(self.catalog) else '')
+                    value['instructions'] = RECONNECT_GUIDANCE + HOST_RECONNECT_GUIDANCE + CHAT_HELP_GUIDANCE + work_guidance + 'For ordinary tabs, resume prior recorded task tabs before opening any new tab. Reuse existing task tabs, and register actually reused business tabs with workspace_cleanup use/pageIds/reason; check mine plus registered physical targets at completion. Use/defer never grant close rights. ' + upstream_instructions
                     if self.cleanup.task_id:
                         value['instructions'] = f'Workspace task_id={self.cleanup.task_id} is already bound. Reuse prior recorded pages. Before final response call workspace_cleanup check including registered used targets; close disposable mine tabs, retain only specific next use or unsaved/pending work, and verify absence. For retain/release pass pageIds as an integer array, not page_id or pages; retain also requires a concrete reason. Every cleanup call requires task_id and has no session argument. ' + value['instructions']
                     result = {'jsonrpc':'2.0', 'id':message['id'], 'result':value}
@@ -1176,6 +1226,7 @@ class Bridge:
             elif method == 'tools/list':
                 value = copy.deepcopy(self.catalog['catalog'])
                 value['tools'] = [tool for tool in value['tools'] if tool.get('name') not in DISABLED_HELP_TOOLS]
+                value['tools'] = [tool for tool in value['tools'] if tool.get('name') not in neo_work_items.PRIVATE_TOOLS]
                 # Reclaim is an internal ledger-validated recovery operation, not
                 # an agent-selected way to acquire arbitrary existing groups.
                 for tool in value['tools']:
@@ -1201,6 +1252,8 @@ class Bridge:
                 cleanup_tool['description'] = RECONNECT_GUIDANCE + cleanup_tool['description']
                 cleanup_tool['inputSchema']['properties']['inventory_receipt'] = copy.deepcopy(INVENTORY_PROPERTY)
                 value['tools'].append(cleanup_tool)
+                if neo_work_items.native_available(self.catalog):
+                    value['tools'].append(copy.deepcopy(neo_work_items.TOOL))
                 result = {'jsonrpc':'2.0','id':message['id'],'result':value}
             elif method in ('resources/list', 'resources/templates/list', 'prompts/list'):
                 key = {'resources/list':'resources','resources/templates/list':'resourceTemplates','prompts/list':'prompts'}[method]
@@ -1217,6 +1270,30 @@ class Bridge:
             elif method is None:
                 await self.post(message)
                 return
+            elif method == 'tools/call' and message['params'].get('name') in neo_work_items.PRIVATE_TOOLS:
+                raise ValueError('Use workspace_work_item with this conversation and business item ID')
+            elif method == 'tools/call' and message['params'].get('name') == neo_work_items.TOOL_NAME:
+                args = message['params'].get('arguments', {})
+                self.active_tools[message['id']] = asyncio.current_task()
+                try:
+                    async with self.tool_lock, self.browser_operation(exclusive=True):
+                        current = self.task_state.bind(self.task_state.task_id, refresh_scope=True) if (
+                            self.task_state and self.task_state.task_id) else {}
+                        if args.get('action') != 'status' and (arrival_endpoint_epoch != self.endpoint_epoch
+                                or arrival_reset_id != current.get('browser_reset_id')
+                                or arrival_retirement_id != current.get('retirement_id')):
+                            raise ValueError('Queued work item request predates a browser or task boundary')
+                        value = await neo_work_items.execute(self, args)
+                    result = {'jsonrpc':'2.0', 'id':message['id'], 'result':{
+                        'content':[{'type':'text','text':json.dumps(value)}], 'structuredContent':value}}
+                except Exception as error:
+                    # An action may already be reserved and dispatched. Never
+                    # report a transport failure as a blanket safe-to-retry.
+                    value = {'workItemStatusRequired':True, 'diagnostic':str(error)}
+                    result = {'jsonrpc':'2.0','id':message['id'],'result':{'isError':True,
+                        'content':[{'type':'text','text':json.dumps(value)}],'structuredContent':value}}
+                finally:
+                    self.active_tools.pop(message['id'],None)
             elif method == "tools/call" and (message.get("params") or {}).get("name") == CLEANUP_TOOL_NAME:
                 self.active_tools[message['id']] = asyncio.current_task()
                 try:
@@ -1316,6 +1393,9 @@ class Bridge:
                         # replacing the saved task's previous physical bindings.
                         if not observation_only:
                             before = await self.prepare_task()
+                            if self.task_state:
+                                neo_work_items.guard_ordinary_write(self.task_state.record, params.get('name'), args, before or {},
+                                    native_script_guard=neo_work_items.native_available(self.catalog))
                             if self.task_state and self.task_state.parked_groups(self.task_state.record):
                                 raise UpstreamError('A legacy parked binding must return to recovery before browser mutations')
                         request, headers = self.tool_request(message)
@@ -1351,6 +1431,7 @@ class Bridge:
                                 and 'result' in result and 'error' not in result and not upstream.get('isError')
                                 and any(c.get('type')=='text' and c.get('text','').strip() for c in upstream.get('content',[]))):
                             delivered_page_inventory = True
+                            self.work_item_inventory_session = self.tool_session
                             if requires_receipt:
                                 if self.inventory_receipt is None:
                                     self.inventory_receipt = str(uuid.uuid4())
@@ -1411,6 +1492,8 @@ class Bridge:
                 # Native hooks parse text with a strict Stop output schema;
                 # diagnostic fields stay in MCP structuredContent, not hook input.
                 hook_value = {"suppressOutput": True} if value.get("cleanupVerified") is False else value
+                if isinstance(error, PriorTaskConflict):
+                    value = dict(value, **error.diagnostics())
                 self.emit({"jsonrpc": "2.0", "id": message["id"], "result": {
                     "content": [{"type": "text", "text": json.dumps(hook_value)}], "structuredContent": value}})
             elif method == "tools/call":
@@ -1419,6 +1502,10 @@ class Bridge:
                 guidance = ("Request was dispatched and will NOT be replayed. Inspect the actual page/saved result before retrying any action."
                             if sent else "Tool request was NOT dispatched. Fix runtime readiness before invoking the tool again.")
                 result = {"isError": True}
+                if isinstance(error, PriorTaskConflict) and not sent:
+                    result["structuredContent"] = error.diagnostics()
+                    guidance = ("NEO_PRIOR_TASK_CONFLICT: The browser answered. The requested action was not dispatched. "
+                                "Preserve the prior binding and live tabs. Reconnecting does not transfer ownership.")
                 if isinstance(error, InventoryReceiptRequired) and not sent:
                     status = "NEO_INVENTORY_RECEIPT_REQUIRED"
                     guidance = 'Tool request was NOT dispatched. Use the receipt and current identifiers from your latest tabs list.'
@@ -1511,6 +1598,8 @@ class Bridge:
                      'recordedGroupTargets': self.task_state.recorded_group_targets(record) if self.task_state else {}}
             if parked := self.task_state.parked_groups(record) if self.task_state else {}:
                 value['parkedGroupTargets'] = {g: receipt['targetIds'] for g, receipt in parked.items()}
+            if pending := neo_work_items.pending_items(record):
+                value['pendingWorkItems'] = pending
             if record.get('browser_reset_pending'):
                 value.update(browserReset=True, priorHandlesRetired=True)
             if self.reset_requires_inventory:
@@ -1602,6 +1691,15 @@ class Bridge:
         pages = final_info['pages'] if final_info is not None else physical['pages'] if physical else structured.get('value')
         value = self.cleanup.review(self.tool_session, pages, args,
             physical_tabs=physical.get('tabs') if physical else None, targets=physical.get('targets') if physical else None)
+        if self.task_state and args.get('action') == 'check':
+            pending = neo_work_items.pending_items(self.task_state.record)
+            if pending:
+                value['pendingWorkItems'] = pending
+                reason = 'Inspect the indicated independent work item. Preserve uncertain results; close disposable issued tabs through workspace_work_item.'
+                if args.get('stop_hook_active') is True:
+                    value['systemMessage'] = reason
+                else:
+                    value.update(decision='block',reason=reason)
         if pending_reconciliation:
             value['pendingReconciliationGroups'] = pending_reconciliation
             value['cleanupStatus'] = 'reconciliation_required'
@@ -1666,6 +1764,7 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
         raise UpstreamError('Official schema catalog does not match the approved server; refresh it without launching a browser')
     from neo_endpoint_identity import transport_browser_identity
     bridge = Bridge(plan["mcp_endpoint"], emit, startup_seconds=55, catalog=catalog,
+                    work_item_authorities=plan.get('work_item_authorities'),
                     endpoint_guard=lambda endpoint: transport_browser_identity(plan, endpoint),
                     state_root=Path(plan['ledger_root']) / 'task-tabs' / args.client, task_id=args.task_id)
     loop = asyncio.get_running_loop()

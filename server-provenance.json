@@ -2,8 +2,8 @@
   "schema_version": 1,
   "version": "0.0.65",
   "source_commit": "c83de8f0947b2e45074c7f71b9899365b433d421",
-  "sha256": "b971b183953a5effeb4dcc396ecbe1a1f0f3f3fbfa25db3353e88d6f09fa1525",
-  "bytes": 34672640,
+  "sha256": "6164db80634dfc870d70baca759d265fc852783f4e5d396834e415ad2d683f09",
+  "bytes": 35793408,
   "patches": {
     "neo-workspace-runtime.patch": "5eb80754f518f830c5a3f230c8f12015d11560010604eee39e06cdb11a70707f",
     "neo-close-notice-0.0.65.patch": "eb41b2fd9c6cf7333e43a08238d942abcbe2a75c8ccab6e4920dfdc4dcb8c3da",
@@ -12,24 +12,25 @@
     "neo-page-alias-0.0.65.patch": "1cc2201d2382c1ee41230cfa83933163b444a4902fe3283d4ee801681b3db8f2",
     "neo-unload-window-0.0.65.patch": "b8a31b58aee33fbe9ae34b40bfaacd57c3ca9890a52ae5ff7c38cbc8d5cdcca3",
     "neo-shutdown-drain-0.0.65.patch": "a4b02df3022ec1044401b22b2cd4ac7048496944d85e0799f7ee8fee11a5ab99",
-    "neo-background-restore-settle-0.0.65.patch": "5a57e3d25ad217c0414e53a707d340e431a713e04006dd88297d5251c62147ad"
+    "neo-background-restore-settle-0.0.65.patch": "5a57e3d25ad217c0414e53a707d340e431a713e04006dd88297d5251c62147ad",
+    "neo-work-items-0.0.65.patch": "95b1f66e659760517477822e97e8e688229896d19ec9bc37933f3cc36b6d47f2"
   },
   "license": "AGPL-3.0-or-later",
   "rustc": "1.98.0",
   "cargo": "1.98.0",
-  "profile": "release optimized; jobs=2",
+  "profile": "release optimized; jobs=1",
   "path_policy": "Rust source and Cargo paths remapped; native C builds use anonymous owned build run without user or task identifiers",
   "private_marker_scan": {
     "user_name": 0,
     "task_id": 0
   },
-  "catalog_origin": "Exact final server independent stdio initialize/tools-list; no browser started",
+  "catalog_origin": "Exact isolated server initialize/tools-list before client-side filtering",
   "qualification_status": "OWNED_BINARY_MCP_AND_SCHEMA_VERIFIED; distribution acceptance recorded separately",
   "corresponding_source": {
     "filename": "neo-server-0.0.65-public-source.zip",
-    "sha256": "74c6c225dd458183ceee25765ed47d12bdcbf071b9e9d3172c4bd6fbb57ccd3d",
-    "bytes": 83905381,
-    "source_files": 2292,
+    "sha256": "034bf75e36ac9d61a9de3ebea7d3a7b0f560a2a018f25aa26938b9e44832323a",
+    "bytes": 83988161,
+    "source_files": 2295,
     "vendor_files": 22125,
     "offline_resolved_packages": 403
   },

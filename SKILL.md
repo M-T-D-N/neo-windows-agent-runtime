@@ -29,6 +29,11 @@ or change permissions.
    duplicate tabs or claiming another active owner.
    Start with plain `resume`. If it returns `autoRetiredGroupId`, the old
    read-only binding was archived. List tabs for a new receipt and continue.
+   A separately authorized application work item can continue while the old
+   draft stays protected. Use `workspace_work_item open` with the application's
+   stable identity to revalidate its issued tab or obtain a new one. Reserve
+   and submit once through this tool. Check the application receipt after a
+   lost reply and close only the issued tab. Codex and AGY share the receipt.
    When the user explicitly gives up an exact prior binding, use the latest
    revision, group and complete target IDs from `begin` with `workspace_cleanup
    abandon`. Leave replacement tabs in that group open. After success, use

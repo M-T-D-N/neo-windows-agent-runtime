@@ -14,7 +14,7 @@ DEFER_CONDITIONS = ('unsaved', 'request_pending', 'other_owner', 'permission_mis
 
 def has_pending_cleanup(value):
     return bool(value.get('pendingPageIds') or value.get('reviewPageIds')
-                or value.get('pendingUsedTargetIds') or value.get('pendingReconciliationGroups'))
+                or value.get('pendingUsedTargetIds') or value.get('pendingReconciliationGroups') or value.get('pendingWorkItems'))
 
 
 def _page_ids(args):

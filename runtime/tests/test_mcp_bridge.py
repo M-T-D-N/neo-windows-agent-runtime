@@ -1541,6 +1541,16 @@ class UsedBridgeTests(unittest.IsolatedAsyncioTestCase):
             await bridge.handle(dict(jsonrpc='2.0',id=11,method='tools/call',params=dict(
                 name='workspace_cleanup',arguments=dict(action='resume',task_id=task))))
             self.assertIn('ownership reconciliation',json.dumps(out[-1]))
+            failure = out[-1]['result']
+            self.assertEqual(failure['structuredContent']['code'], 'NEO_PRIOR_TASK_CONFLICT')
+            self.assertEqual(failure['structuredContent']['pendingReconciliationGroups'][0]['groupId'], 'prior-group')
+            self.assertEqual(set(json.loads(failure['content'][0]['text'])), {'decision', 'reason'})
+            await bridge.handle(dict(jsonrpc='2.0',id=12,method='tools/call',params=dict(
+                name='tabs',arguments=dict(action='new',url='about:blank'))))
+            failure = out[-1]['result']
+            self.assertTrue(failure['isError'])
+            self.assertFalse(failure['structuredContent']['requestedActionExecuted'])
+            self.assertIn('NEO_PRIOR_TASK_CONFLICT', failure['content'][0]['text'])
             self.assertFalse(any(c.get('params',{}).get('name')=='tabs' for c in calls))
 
     async def test_durable_use_survives_reconnect_alias_loss_and_only_absence_clears_it(self):
