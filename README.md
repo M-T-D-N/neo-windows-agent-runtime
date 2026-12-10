@@ -71,6 +71,25 @@ operation ID in the same transaction. This lets a client read the original
 result after a lost reply. On a third-party site, use its authoritative
 readback where available and retain the pending tab if the outcome is unclear.
 
+## Windows taskbar shortcut
+
+The managed entry point for a user opening the browser is
+`runtime/start-neo.ps1 -Show` (in an installation, use the installed runtime
+scripts). It brings up an existing dedicated Neo window or starts the
+configured profile with the managed server. Windows can deny foreground
+activation. The launcher reports that separately and does not open a
+replacement window to work around it.
+
+To update an existing `BrowserOS neo` taskbar shortcut belonging to this
+installation, run `set-neo-taskbar-shortcut.ps1` beside the launcher to preview
+the target and icon, then run it with `-Apply`. It preserves the existing
+shortcut's BrowserClaw app identity and selects the current browser
+executable's icon resource. Repeat after a browser upgrade or rollback.
+Check in Explorer that the pin selects the already running window and that it
+groups with the running icon. A successful shortcut write alone does not
+verify how Explorer groups the window. `-Background` remains available for
+unattended launches.
+
 ## Unattended operation
 
 The stdio bridge omits the two in-browser human-help tools for Codex and AGY.

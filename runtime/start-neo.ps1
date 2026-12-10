@@ -1,7 +1,10 @@
 [CmdletBinding()]
-param([switch]$Check,[switch]$RestoreSession,[switch]$StopOwnedRecoveryServer,[switch]$RuntimeWorker,[switch]$Background)
+param([switch]$Check,[switch]$RestoreSession,[switch]$StopOwnedRecoveryServer,[switch]$RuntimeWorker,[switch]$Background,[switch]$Show)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
+if($Show -and ($Background -or $Check -or $StopOwnedRecoveryServer -or $RuntimeWorker)){
+    throw '-Show is only for an interactive start or reuse'
+}
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $OutputEncoding=[Console]::OutputEncoding
 . (Join-Path $PSScriptRoot 'neo-runtime-common.ps1')
@@ -57,9 +60,42 @@ namespace WorkspaceNeo {
         public static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
         [DllImport("kernel32.dll")]
         public static extern bool CloseHandle(IntPtr handle);
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindowAsync(IntPtr window, int command);
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
     }
 }
 "@
+}
+# Only an explicit interactive action requests foreground activation.
+function Show-DedicatedBrowser {
+    param($Running)
+    if(@($Running).Count -ne 1){throw 'Expected one dedicated Neo browser for -Show'}
+    $browser=Get-Process -Id $Running.ProcessId -ErrorAction Stop
+    if($browser.Path -ne $exe -or [Math]::Abs($browser.StartTime.ToUniversalTime().Ticks - $Running.CreationDate.ToUniversalTime().Ticks) -ge 10){
+        throw 'Dedicated Neo process identity changed before showing its window'
+    }
+    $deadline=[DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $browser.Refresh()
+        if($browser.HasExited){throw 'Dedicated Neo exited before showing its window'}
+        $window=$browser.MainWindowHandle
+        if($window -ne [IntPtr]::Zero){break}
+        Start-Sleep -Milliseconds 100
+    } while([DateTime]::UtcNow -lt $deadline)
+    if($window -eq [IntPtr]::Zero){throw 'No existing dedicated Neo window is available'}
+    if([WorkspaceNeo.Lifetime]::IsIconic($window)){
+        [void][WorkspaceNeo.Lifetime]::ShowWindowAsync($window,9)
+    }
+    [void][WorkspaceNeo.Lifetime]::SetForegroundWindow($window)
+    if([WorkspaceNeo.Lifetime]::GetForegroundWindow() -ne $window){
+        Write-Warning 'Windows did not confirm foreground activation of the existing Neo window'
+    }
 }
 function Start-PersistentRuntimeWorker {
     $launcher=Join-Path $PSScriptRoot 'start-neo.ps1'
@@ -101,6 +137,7 @@ function Start-PersistentRuntimeWorker {
     $running=@(Get-DedicatedBrowser)
     $status=Write-RuntimeStatus $running
     if(-not $status.running -or -not $status.mcpReady){throw 'Activated runtime is not MCP ready'}
+    if($Show){Show-DedicatedBrowser $running}
     $status
 }
 # A native MCP client may be created for several conversations simultaneously.
@@ -129,6 +166,7 @@ try {
     }
     $running=@(Get-DedicatedBrowser)
     if($running.Count){
+        if($Show){Show-DedicatedBrowser $running}
         & (Join-Path $PSScriptRoot 'ensure-neo-mcp.ps1') | Out-Null
         Write-RuntimeStatus $running;return
     }
@@ -204,6 +242,7 @@ try {
     } while([DateTime]::UtcNow -lt $deadline)
     if(-not $running.Count){throw 'neo launch returned without a dedicated browser process'}
     & (Join-Path $PSScriptRoot 'ensure-neo-mcp.ps1') -WaitForManagedStartup | Out-Null
+    if($Show){Show-DedicatedBrowser $running}
     [pscustomobject]@{started=$p.Id;profile=$plan.profile_root;serverState=$state;intent='Persistent dedicated agent browser'}
 } catch {
     if($workerTranscript){Write-Host ($_ | Out-String)}
