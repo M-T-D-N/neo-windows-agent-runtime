@@ -231,7 +231,8 @@ async def sse_messages(response: httpx.Response):
 class Bridge:
     def __init__(self, endpoint: str, emit: Callable[[dict], None], *, client=None,
                  starter=None, startup_seconds: float = 45, catalog=None, state_root=None, task_id=None,
-                 backend_resolver=None, endpoint_guard=None, browser_generation=None, work_item_authorities=None):
+                 backend_resolver=None, endpoint_guard=None, browser_generation=None, work_item_authorities=None,
+                 archive_absent_bindings=False):
         address = urlsplit(endpoint)
         if (address.scheme != "http" or address.hostname != "127.0.0.1"
                 or address.path != "/mcp" or address.username or address.password
@@ -272,6 +273,7 @@ class Bridge:
         self.catalog = catalog or json.loads((ROOT / 'official-tools.json').read_text(encoding='utf-8'))
         self.task_state = TaskState(state_root) if state_root else None
         self.work_item_authorities = work_item_authorities or {}
+        self.archive_absent_bindings = archive_absent_bindings is True
         self.task_prepared = False
         self.execution_id = os.environ.get('WORKSPACE_NEO_EXECUTION_ID')
         if task_id and self.task_state:
@@ -659,12 +661,12 @@ class Bridge:
             {t['targetId']: tuple(t.get(key) for key in identity_keys) for t in tabs})
         return counts, fingerprint
 
-    async def stable_retirement_evidence(self, baseline, selection, *, abandon=False, assessment=False, automatic=False):
+    async def stable_retirement_evidence(self, baseline, selection, *, abandon=False, assessment=False, automatic=False, existing_session=False):
         if not self.task_state or not self.tool_session:
             raise UpstreamError('Retirement requires a durable task and an existing Neo session')
         if not assessment:
             await self.ensure_ready(allow_start=False)
-        observation_session = self.tool_session if assessment or abandon or automatic else None
+        observation_session = self.tool_session if assessment or abandon or automatic or existing_session else None
         _, first = await self.verify_retirement_absence(
             baseline, selection, abandon=abandon, automatic=automatic, observation_session=observation_session)
         if await self.guard_endpoint() is False:
@@ -687,9 +689,11 @@ class Bridge:
         evidence = await self.stable_retirement_evidence(baseline, selection, assessment=True)
         if self.task_state.read_record() != baseline:
             raise UpstreamError('Task record changed during assessment; inspect the latest revision')
+        preapproved = self.may_archive_absent_binding(baseline, targets)
         return dict(groupId=group_id, retirementStatus='absent_at_assessment', absenceVerified=evidence,
-                    retirementInput=selection, userAuthorizationRequired=True,
-                    notice='Ask the user to authorize retirement. Retire rechecks browser inventory and revision.')
+                    retirementInput=selection, userAuthorizationRequired=not preapproved,
+                    notice=('Use plain workspace_cleanup resume with a fresh tabs receipt. Standing approval covers this absent binding.'
+                            if preapproved else 'Ask the user to authorize retirement. Retire rechecks browser inventory and revision.'))
 
     async def retire_task_group(self, message, selection, operation_guard, *, abandon=False):
         if not self.task_state:
@@ -739,8 +743,7 @@ class Bridge:
                 raise UpstreamError('Restored task evidence requires explicit recovery; preserve original binding: '
                                     + self.restored_binding_details(missing))
 
-    @staticmethod
-    def restored_binding_details(missing):
+    def restored_binding_details(self, missing):
         no_match = [group['priorGroupId'] for group in missing if not group['candidates']]
         prefix = ''
         if len(missing) > 1:
@@ -750,6 +753,10 @@ class Bridge:
                       'Read the latest revision with begin after each change. ')
         if not no_match:
             return prefix + 'read-only restored candidates: ' + json.dumps(missing)
+        if self.archive_absent_bindings:
+            prefix = ('Call plain workspace_cleanup resume with a fresh tab inventory first. '
+                      'Standing approval covers groups proven absent without protected work items or deferred targets. '
+                      + prefix)
         return (prefix + 'No restored candidates for ' + json.dumps(no_match)
                 + '. Candidate absence does not prove tab absence. Use assess_retirement with the exact old '
                   'group ID, then retire only after user authorization. If the user explicitly gives up the old '
@@ -757,7 +764,18 @@ class Bridge:
                   'and recorded targets. Leave the replacement tabs open. '
                   'read-only restored candidates: ' + json.dumps(missing))
 
-    async def auto_retire_passive_group(self, info, operation_guard):
+    def may_archive_absent_binding(self, record, targets):
+        if not self.archive_absent_bindings or any(
+                page.get('deferred') and page.get('targetId') in targets for page in record.get('used_tabs', [])):
+            return False
+        for item in record.get('work_items', {}).values():
+            binding = item.get('binding') or {}
+            if item.get('state') != 'closed' and (binding.get('targetId') in targets or
+                   not binding and item.get('pending')):
+                return False
+        return True
+
+    async def auto_retire_missing_group(self, info, operation_guard):
         record = self.task_state.read_record()
         if not isinstance(info.get('targets'), list):
             return
@@ -771,22 +789,33 @@ class Bridge:
         for group in sorted(missing):
             targets = by_group[group]
             prior = [p for p in record['pages'] + record.get('prior_bindings', []) if p.get('groupId') == group]
-            if (not passive or not all(any(all(proof.get(k) == page.get(k) for k in
-                    ('targetId', 'tabId', 'windowId', 'groupId', 'url')) for proof in passive) for page in prior)
-                    or any(key[1] in targets for key, _ in record.get('retained', []))
-                    or any(key[1] in targets for key in record.get('review_required', []))
-                    or any(p.get('deferred') and p.get('targetId') in targets for p in record.get('used_tabs', []))):
+            if any(p.get('deferred') and p.get('targetId') in targets for p in record.get('used_tabs', [])):
+                continue
+            passive_only = (bool(passive) and all(any(all(proof.get(k) == page.get(k) for k in
+                ('targetId', 'tabId', 'windowId', 'groupId', 'url')) for proof in passive) for page in prior)
+                and not any(key[1] in targets for key, _ in record.get('retained', []))
+                and not any(key[1] in targets for key in record.get('review_required', [])))
+            preapproved = (not passive_only and self.may_archive_absent_binding(record, targets)
+                           and not any(g.get('id', g.get('groupId')) == group for g in info['groups']))
+            if not passive_only and not preapproved:
                 continue
             selection = dict(group_id=group, revision=record['state_revision'], target_ids=targets)
             baseline = self.task_state.retirement_record(group, selection['revision'], targets)
             if baseline != record:
                 raise UpstreamError('Task changed before automatic resume; inspect the current binding')
-            evidence = await self.stable_retirement_evidence(record, selection, automatic=True)
+            # Only the existing passive path permits a live replacement group.
+            evidence = await self.stable_retirement_evidence(
+                record, selection, automatic=passive_only, existing_session=preapproved)
             revision = self.task_state.archive_group(record, group, set(targets), operation_guard, automatic=True)
             self.bind_task(self.task_state.task_id)
-            return dict(autoRetiredGroupId=group, stateRevision=revision, absenceVerified=evidence,
-                        freshInventoryRequired=True, browserTabsChanged=False, requestedActionExecuted=False,
-                        nextStep='List tabs now and use the new receipt. Resume any remaining recorded groups before new work.')
+            result = dict(autoRetiredGroupId=group, stateRevision=revision, absenceVerified=evidence,
+                          freshInventoryRequired=True, browserTabsChanged=False, requestedActionExecuted=False,
+                          nextStep='List tabs now and use the new receipt. Resume any remaining recorded groups before new work.')
+            if preapproved:
+                result.update(retirementPolicy='standing_absence_authorization',
+                              priorOutcomeReadbackRequired=True,
+                              nextStep=result['nextStep'] + ' Check the service record for any unconfirmed prior action. Never replay it.')
+            return result
 
     async def prepare_task(self, *, claim=True, recovery=None, allow_expired=False, auto_guard=None):
         if not self.task_state:
@@ -796,7 +825,7 @@ class Bridge:
         info = await self.inventory()
         self.task_state.checkpoint_session(self.tool_session)
         if auto_guard is not None and recovery is None:
-            retired = await self.auto_retire_passive_group(info, auto_guard)
+            retired = await self.auto_retire_missing_group(info, auto_guard)
             if retired:
                 return retired
         tabs_schema = next((tool.get('inputSchema',{}) for tool in self.catalog['catalog']['tools'] if tool.get('name')=='tabs'), {})
@@ -1250,6 +1279,12 @@ class Bridge:
                         properties.pop('prior', None)
                 cleanup_tool = copy.deepcopy(CLEANUP_TOOL)
                 cleanup_tool['description'] = RECONNECT_GUIDANCE + cleanup_tool['description']
+                if self.archive_absent_bindings:
+                    cleanup_tool['description'] += (
+                        ' This installation has standing authorization for metadata-only archival of conclusively absent groups. '
+                        'On missing recovery candidates, call plain resume with a fresh tabs receipt before requesting approval. '
+                        'If assess_retirement returns userAuthorizationRequired=false, use resume without asking. '
+                        'Check the service result of an unconfirmed prior action before continuing.')
                 cleanup_tool['inputSchema']['properties']['inventory_receipt'] = copy.deepcopy(INVENTORY_PROPERTY)
                 value['tools'].append(cleanup_tool)
                 if neo_work_items.native_available(self.catalog):
@@ -1765,6 +1800,7 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
     from neo_endpoint_identity import transport_browser_identity
     bridge = Bridge(plan["mcp_endpoint"], emit, startup_seconds=55, catalog=catalog,
                     work_item_authorities=plan.get('work_item_authorities'),
+                    archive_absent_bindings=plan.get('archive_absent_bindings'),
                     endpoint_guard=lambda endpoint: transport_browser_identity(plan, endpoint),
                     state_root=Path(plan['ledger_root']) / 'task-tabs' / args.client, task_id=args.task_id)
     loop = asyncio.get_running_loop()

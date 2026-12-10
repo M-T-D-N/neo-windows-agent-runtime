@@ -490,6 +490,60 @@ class RetireMissingGroupTests(unittest.IsolatedAsyncioTestCase):
         await queued
         self.assertIn('predates task retirement', json.dumps(queued_out[-1]))
 
+    async def test_standing_approval_archives_missing_retained_review_binding(self):
+        self.setup_task()
+        bridge, replies = self.connect()
+        bridge.archive_absent_bindings = True
+        before = copy.deepcopy((self.pages, self.groups))
+        retained = copy.deepcopy(self.saved['retained'])
+        await bridge.handle(self.tabs_request('list'))
+        await bridge.handle(self.cleanup_request('assess_retirement', group_id='old-group'))
+        assessment = replies[-1]['result']['structuredContent']
+        self.assertFalse(assessment['userAuthorizationRequired'])
+        await bridge.handle(self.cleanup_request('resume'))
+        result = replies[-1]['result']['structuredContent']
+        self.assertEqual(result['autoRetiredGroupId'], 'old-group')
+        self.assertEqual(result['retirementPolicy'], 'standing_absence_authorization')
+        self.assertTrue(result['priorOutcomeReadbackRequired'])
+        self.assertTrue(result['freshInventoryRequired'])
+        self.assertFalse(result['browserTabsChanged'])
+        self.assertFalse(result['requestedActionExecuted'])
+        record = json.loads(self.path.read_bytes())
+        self.assertEqual(record['retired_bindings'][-1]['removed']['retained'], retained)
+        self.assertEqual(record['retired_bindings'][-1]['removed']['review_required'], self.saved['review_required'])
+        self.assertEqual(record['pages'], [self.saved['pages'][1]])
+        self.assertEqual(record['outputs'], self.saved['outputs'])
+        self.assertEqual((self.pages, self.groups), before)
+        self.assertEqual(self.inventory_reads, 4)
+
+    async def test_standing_approval_preserves_live_uncertain_and_pending_bindings(self):
+        for reason in ('same-url', 'replacement-group', 'deferred', 'work-item', 'concurrent-change'):
+            with self.subTest(reason=reason):
+                self.setup_task()
+                old = self.saved['pages'][0]
+                if reason == 'same-url':
+                    self.pages[-1]['url'] = old['url']
+                if reason == 'replacement-group':
+                    self.groups.append(dict(id='old-group'))
+                    self.pages[-1]['groupId'] = 'old-group'
+                if reason == 'deferred':
+                    self.saved['used_tabs'][0]['deferred'] = {'condition': 'request_pending'}
+                if reason == 'work-item':
+                    self.saved['work_items'] = {'pending-item': {
+                        'state': 'pending', 'binding': {'targetId': old['targetId']}}}
+                if reason == 'concurrent-change':
+                    self.change_revision_during_proof = True
+                self.path.write_text(json.dumps(self.saved), encoding='utf-8')
+                bridge, replies = self.connect()
+                bridge.archive_absent_bindings = True
+                await bridge.handle(self.cleanup_request('resume'))
+                result = replies[-1]['result']['structuredContent']
+                self.assertEqual(result.get('decision'), 'block', result)
+                record = json.loads(self.path.read_bytes())
+                self.assertEqual(record['pages'], self.saved['pages'])
+                self.assertFalse(record.get('retired_bindings'))
+                self.assertFalse(any(name == 'tabs' for name, _ in self.calls))
+
     async def test_auto_resume_preserves_unproven_protected_and_unstable_bindings(self):
         for case in ('legacy', 'legacy-writer', 'same-url', 'retained', 'review', 'deferred', 'tab-id',
                      'unknown-owner', 'hidden-target', 'revision-drift', 'inventory-drift', 'lost-session'):

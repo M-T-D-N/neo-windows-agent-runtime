@@ -71,6 +71,27 @@ operation ID in the same transaction. This lets a client read the original
 result after a lost reply. On a third-party site, use its authoritative
 readback where available and retain the pending tab if the outcome is unclear.
 
+## Recover a disappeared task group without repeated approval
+
+When the installation owner has granted standing approval to archive missing
+browser bindings, set `"archive_absent_bindings": true` in the private
+`runtime/runtime-plan.json`. The bridge reads this setting when the client
+connects. It applies to both Codex and AGY and defaults to disabled.
+
+Refresh the tab inventory, then call plain `workspace_cleanup resume`. If
+`assess_retirement` reports `userAuthorizationRequired: false`, use the same
+resume path with the new inventory receipt. It verifies the group's complete
+absence against two live native inventories and checks the task revision
+before archiving one binding. An original target or tab ID, a possible live
+match at the same address, a replacement group, a protected work item or a
+deferred tab keeps the stateful binding in recovery. The existing read-only
+recovery path remains available.
+
+The archive keeps the old binding and its retention evidence. It does not
+close tabs, transfer ownership, or replay an operation. If the prior send,
+save, or submission has no confirmed outcome, check the service before acting.
+Get a fresh tab inventory after an archive before opening or mutating a page.
+
 ## Windows taskbar shortcut
 
 The managed entry point for a user opening the browser is
