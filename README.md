@@ -111,6 +111,15 @@ groups with the running icon. A successful shortcut write alone does not
 verify how Explorer groups the window. `-Background` remains available for
 unattended launches.
 
+## Reconnecting after a browser restart
+
+A Stop cleanup check reconnects once to an already running, verified Neo if
+the browser process has changed. It repeats the read-only check with a new
+session. It does not start Neo, change tabs, or replay a previous browser
+action. The next page request still needs a fresh caller-visible tab inventory.
+A missing or changed session during the check leaves cleanup unverified and
+preserves the current binding.
+
 ## Unattended operation
 
 The stdio bridge omits the two in-browser human-help tools for Codex and AGY.

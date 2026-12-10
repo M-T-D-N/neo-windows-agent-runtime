@@ -1243,6 +1243,103 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.endpoint_browser, generation)
         self.assertTrue(bridge.reset_requires_inventory)
 
+    async def test_stop_reconnects_to_verified_generation_without_replaying_browser_work(self):
+        task = '00000000-0000-4000-8000-000000000001'
+        scenarios = ((False, False, None), (False, True, None), (True, False, None),
+                     (False, False, 1), (False, False, 2), (False, False, 3),
+                     (False, True, 'replaced_again'), (False, False, 'no_session'))
+        for retains_group, detected_before_hook, drift_at in scenarios:
+            with self.subTest(group=retains_group, detected_before_hook=detected_before_hook, drift_at=drift_at), tempfile.TemporaryDirectory(
+                    dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as state:
+                calls = []
+                generation = (11, 200.0)
+                page = dict(pageId=7, tabId=21, targetId='prior-target', groupId='prior-group',
+                            windowId=30, url='https://example.invalid/review', ownership='mine')
+
+                def handler(request):
+                    nonlocal generation
+                    rpc = json.loads(request.content)
+                    if rpc['method'] == 'ping':
+                        return response(request, status=404)
+                    if rpc['method'] == 'initialize':
+                        return response(request, {'protocolVersion': '2025-03-26'})
+                    self.assertEqual(rpc['method'], 'tools/call')
+                    params = rpc['params']
+                    args = params['arguments']
+                    calls.append((params['name'], args))
+                    base = {'_meta': {SESSION_META_KEY: 'fresh-handle'}}
+                    if params['name'] == 'tabs':
+                        self.assertEqual(args['action'], 'list')
+                        self.assertNotEqual(args.get('session'), 'old-handle')
+                        base['content'] = [{'type': 'text', 'text': "User's tabs: none"}]
+                        if drift_at == 'no_session':
+                            base.pop('_meta')
+                        if drift_at == 'replaced_again':
+                            generation = (12, 300.0)
+                    else:
+                        self.assertEqual(params['name'], 'run')
+                        self.assertEqual(args['session'], 'fresh-handle')
+                        self.assertIn('Target.getTargets', args['code'])
+                        value = dict(pages=[], groups=[], targets=[]) if 'Browser.getTabGroups' in args['code'] else []
+                        base['structuredContent'] = {'ok': True, 'value': value}
+                        if sum(name == 'run' for name, _ in calls) == drift_at:
+                            if drift_at == 2:
+                                base.pop('_meta')
+                            else:
+                                base['_meta'][SESSION_META_KEY] = 'old-handle'
+                    return response(request, base)
+
+                async def forbidden_start():
+                    self.fail('Stop reconnect must not start the browser')
+
+                bridge, replies = await self.make_bridge(handler, starter=forbidden_start)
+                bridge.task_state = neo_mcp_bridge.TaskState(state)
+                bridge.bind_task(task)
+                bridge.initialize = INIT
+                bridge.tool_session = 'old-handle'
+                bridge.protocol = '2025-03-26'
+                bridge.endpoint_browser = (10, 100.0)
+                bridge.browser_generation = lambda: generation
+                if retains_group:
+                    bridge.task_state.save('old-handle', [page], [dict(id='prior-group', title='review')])
+                before = bridge.task_state.read_record()
+                if detected_before_hook:
+                    with self.assertRaisesRegex(UpstreamError, 'Browser replacement verified'):
+                        await bridge.ensure_ready()
+                stop = {'jsonrpc':'2.0', 'id':9, 'method':'tools/call', 'params':{
+                    'name':'workspace_cleanup', 'arguments':{
+                        'action':'check', 'task_id':task, 'stop_hook_active':True}}}
+                await bridge.handle(stop)
+                result = replies[-1]['result']['structuredContent']
+                self.assertEqual(bridge.endpoint_epoch, 1)
+                self.assertEqual(bridge.tool_session, 'old-handle' if drift_at == 'no_session' else 'fresh-handle')
+                self.assertTrue(bridge.reset_requires_inventory)
+                self.assertIsNone(bridge.inventory_receipt)
+                self.assertEqual(sum(name == 'tabs' for name, _ in calls), 1)
+                if drift_at:
+                    self.assertEqual(sum(name == 'run' for name, _ in calls), drift_at if isinstance(drift_at, int) else 0)
+                    self.assertEqual(result['cleanupStatus'], 'unverified')
+                    self.assertFalse(result['cleanupVerified'])
+                    self.assertIn('call tabs action=list separately', result['diagnostic'])
+                    self.assertEqual(json.loads(replies[-1]['result']['content'][0]['text']), {'suppressOutput': True})
+                    self.assertEqual(bridge.task_state.read_record(), before)
+                    self.assertIsNone(bridge.cleanup_reconnected_session)
+                    if drift_at == 'no_session':
+                        self.assertIsNotNone(bridge.protocol)
+                        await bridge.handle(dict(stop, id=10))
+                        self.assertEqual([name for name, _ in calls], ['tabs', 'tabs'])
+                        self.assertFalse(replies[-1]['result']['structuredContent']['cleanupVerified'])
+                        self.assertEqual(bridge.task_state.read_record(), before)
+                elif retains_group:
+                    self.assertIn('preserve original binding', result['systemMessage'])
+                    self.assertEqual(bridge.task_state.read_record(), before)
+                else:
+                    self.assertEqual(result['pendingPageIds'], [])
+                    self.assertNotIn('systemMessage', result)
+                    await bridge.handle(dict(CALL, id=10))
+                    self.assertTrue(replies[-1]['result']['structuredContent']['freshInventoryProvided'])
+                    self.assertFalse(replies[-1]['result']['structuredContent']['requestedActionExecuted'])
+
     async def test_offline_check_is_unverified_without_stop_continuation_or_state_loss(self):
         import copy
         import tempfile

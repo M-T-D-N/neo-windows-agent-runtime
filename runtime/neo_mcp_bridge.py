@@ -148,6 +148,10 @@ class UpstreamError(Exception):
     pass
 
 
+class ObservationSessionChanged(UpstreamError):
+    pass
+
+
 class PriorTaskConflict(UpstreamError):
     """A live inventory blocked the requested action before dispatch."""
 
@@ -265,6 +269,7 @@ class Bridge:
         self.cleanup = CleanupPolicy()
         self.cleanup_empty_session: str | None = None
         self.cleanup_closed_session: str | None = None
+        self.cleanup_reconnected_session: str | None = None
         self.reset_pending = False
         self.reset_requires_begin = False
         self.reset_requires_inventory = False
@@ -302,7 +307,7 @@ class Bridge:
             self.endpoint_browser = identity
         return identity
 
-    async def reconcile_endpoint_browser(self, error):
+    async def refresh_endpoint_browser(self, error):
         if isinstance(error, BrowserRecordStale):
             # This entry point only rebinds an existing verified CDP owner.
             # It never launches a browser, stops a server or sends an RPC.
@@ -315,8 +320,12 @@ class Bridge:
         self.session = self.protocol = None
         self.task_prepared = False
         self.cleanup_empty_session = self.cleanup_closed_session = None
+        self.cleanup_reconnected_session = None
         self.reset_requires_inventory = True
-        self.inventory_receipt = None
+        self.inventory_receipt = self.work_item_inventory_session = None
+
+    async def reconcile_endpoint_browser(self, error):
+        await self.refresh_endpoint_browser(error)
         raise UpstreamError('Browser replacement verified. Call tabs action=list and select current IDs; '
                             'the original request was not dispatched.')
 
@@ -444,7 +453,7 @@ class Bridge:
         handle = (result.get('_meta') or {}).get(SESSION_META_KEY)
         if observation_session is not None:
             if self.reset_pending or handle != observation_session:
-                raise UpstreamError('Neo session changed during assessment; call tabs action=list separately')
+                raise ObservationSessionChanged('Neo session changed during observation; call tabs action=list separately')
         elif handle:
             self.tool_session = handle
             self.consume_reset_receipt()
@@ -461,11 +470,11 @@ class Bridge:
             raise UpstreamError('Task reconciliation failed; no browser action may be replayed')
         return result
 
-    async def inventory(self):
+    async def inventory(self, *, observation_session=None):
         result = await self.internal_tool('run', {'code':
             'const pages=await browser.pages.list(); const targets=(await browser.cdp("Target.getTargets",{})).targetInfos.map(t=>t.targetId); '
             'const groups=(await browser.cdp("Browser.getTabGroups",{})).groups; '
-            'return {pages,groups,targets};'})
+            'return {pages,groups,targets};'}, observation_session=observation_session)
         structured = result.get('structuredContent') or {}
         if structured.get('ok') is not True or not isinstance(structured.get('value'), dict):
             raise UpstreamError('Task inventory unavailable; preserve prior bindings')
@@ -486,7 +495,7 @@ class Bridge:
                 'const absent=[]; for (const targetId of ' + json.dumps(missing) + ') {'
                 'try {await browser.cdp("Target.getTargetInfo",{targetId}); return {absent:[],present:targetId};}'
                 'catch(e) {if(e.message!=="CDP error: No target with given id found") throw e; absent.push(targetId);}} '
-                'return {absent};'})
+                'return {absent};'}, observation_session=observation_session)
             evidence = proof.get('structuredContent') or {}
             value = evidence.get('value')
             if (evidence.get('ok') is not True or not isinstance(value, dict)
@@ -1337,7 +1346,7 @@ class Bridge:
                             local_only=action in ('begin','outputs'),
                             exclusive=action in ('resume','retire','abandon','unpark_recovery')) as guard:
                         if (arrival_endpoint_epoch != self.endpoint_epoch and
-                                (message.get('params') or {}).get('arguments',{}).get('action') not in ('begin','outputs')):
+                                action not in ('begin','outputs','check')):
                             raise UpstreamError('Cleanup was queued before browser replacement; use current tab inventory')
                         result = await self.cleanup_call(message, operation_guard=guard,
                                                          arrival_retirement_id=arrival_retirement_id)
@@ -1516,8 +1525,8 @@ class Bridge:
             if method == "tools/call" and (message.get("params") or {}).get("name") == CLEANUP_TOOL_NAME:
                 args = (message.get("params") or {}).get("arguments") or {}
                 active = args.get("stop_hook_active") is True
-                if args.get("action") == "check" and isinstance(error, httpx.ConnectError):
-                    # An unreachable endpoint proves no cleanup outcome. Preserve
+                if args.get("action") == "check" and isinstance(error, (httpx.ConnectError, ObservationSessionChanged)):
+                    # An unreachable endpoint or unpinned observation proves no cleanup outcome. Preserve
                     # task bindings and retention, but do not turn browser OFF into
                     # repeated Stop continuations or start it just for this check.
                     value = {"cleanupStatus": "unverified", "cleanupVerified": False,
@@ -1664,6 +1673,8 @@ class Bridge:
             if self.cleanup.used:
                 raise UpstreamError('Recorded used task targets lack a current browser handle; cleanup is unverified')
             value = {"pendingPageIds": [], "retained": [], "browserUsed": False}
+        elif args.get('action') == 'check':
+            value = await self.check_task_tabs(args)
         else:
             value = await self.review_task_tabs(args)
         if args.get('action') == 'check' and self.task_state:
@@ -1673,14 +1684,58 @@ class Bridge:
         return {"jsonrpc": "2.0", "id": message["id"], "result": {
             "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "structuredContent": value}}
 
-    async def review_task_tabs(self, args):
+    async def reconnect_cleanup_session(self):
+        # The previous handle remains a marker of unfinished cleanup if a
+        # read-only reconnect fails before receiving a verified new handle.
+        previous = self.tool_session
+        self.cleanup_reconnected_session = None
+        self.tool_session = None
+        try:
+            await self.ensure_ready(allow_start=False)
+            await self.internal_tool('tabs', {'action': 'list'})
+            if not isinstance(self.tool_session, str) or not self.tool_session or self.tool_session == previous:
+                raise UpstreamError('No fresh Neo session was established')
+            self.cleanup_reconnected_session = self.tool_session
+        except (UpstreamError, httpx.TransportError, BrowserRecordStale, OwnedEndpointTransition) as error:
+            raise ObservationSessionChanged(
+                'Neo cleanup could not verify a fresh session; call tabs action=list separately') from error
+        finally:
+            if self.cleanup_reconnected_session is None:
+                self.tool_session = previous
+
+    async def check_task_tabs(self, args):
+        # A transport handshake alone does not verify a new browser tool session.
+        try:
+            if not (self.endpoint_epoch and self.reset_requires_inventory):
+                return await self.review_task_tabs(args)
+            if self.cleanup_reconnected_session and self.cleanup_reconnected_session == self.tool_session:
+                return await self.review_task_tabs(args, observation_session=self.tool_session)
+            await self.guard_endpoint()
+        except (ObservationSessionChanged, OwnedEndpointTransition, SessionGone) as error:
+            self.cleanup_reconnected_session = None
+            raise ObservationSessionChanged(
+                'Neo changed during cleanup observation; call tabs action=list separately') from error
+        except (BrowserRecordStale, BrowserGenerationChanged) as error:
+            await self.refresh_endpoint_browser(error)
+        # One read-only reconnect per check, even if Neo changes again during it.
+        await self.reconnect_cleanup_session()
+        try:
+            return await self.review_task_tabs(args, observation_session=self.cleanup_reconnected_session)
+        except (BrowserRecordStale, BrowserGenerationChanged, ObservationSessionChanged,
+                OwnedEndpointTransition, SessionGone) as error:
+            self.cleanup_reconnected_session = None
+            raise ObservationSessionChanged(
+                'Neo changed during cleanup after reconnect; call tabs action=list separately') from error
+
+    async def review_task_tabs(self, args, *, observation_session=None):
         """Inspect an existing session only; no readiness startup or action replay."""
         pending_reconciliation = []
+        observation_args = {} if observation_session is None else {'observation_session': observation_session}
         if self.task_state:
             # Observation and preservation must remain possible during an
             # ownership conflict. Inspect it without claiming or overwriting
             # the original physical bindings; never call prepare_task here.
-            info = await self.inventory()
+            info = await self.inventory(**observation_args)
             self.require_restored_binding(info)
             candidates, conflicts = self.task_state.reconciliation(info['pages'], info['groups'], native_targets=info.get('targets'))
             pending_reconciliation = conflicts + [dict(groupId=gid,
@@ -1695,6 +1750,8 @@ class Bridge:
         reply = await self.post(request, headers=headers, timeout=20)
         result = (reply or {}).get("result") or {}
         returned = (result.get("_meta") or {}).get(SESSION_META_KEY)
+        if observation_session is not None and (self.reset_pending or returned != observation_session):
+            raise ObservationSessionChanged('Neo session changed during cleanup; call tabs action=list separately')
         if returned and returned != self.tool_session:
             # Server restart/expiry does not establish ownership inheritance.
             self.tool_session = returned
@@ -1705,7 +1762,9 @@ class Bridge:
         physical = None
         scope_session = self.tool_session
         if self.cleanup.used or args.get('action') in ('use','defer'):
-            physical = await self.internal_tool('run', {'code': 'return {tabs:(await browser.cdp("Browser.getTabs",{})).tabs, targets:(await browser.cdp("Target.getTargets",{})).targetInfos.map(t=>t.targetId), pages:await browser.pages.list()};'})
+            physical = await self.internal_tool('run', {
+                'code': 'return {tabs:(await browser.cdp("Browser.getTabs",{})).tabs, targets:(await browser.cdp("Target.getTargets",{})).targetInfos.map(t=>t.targetId), pages:await browser.pages.list()};'},
+                **observation_args)
             physical = (physical.get('structuredContent') or {})
             if physical.get('ok') is not True or not isinstance(physical.get('value'),dict):
                 raise UpstreamError('Used physical inventory unavailable; preserve task scope')
@@ -1716,7 +1775,7 @@ class Bridge:
         if self.task_state:
             # Finish every observation before changing retention/used scope or
             # completion flags. A later snapshot can reveal a replaced browser.
-            final_info = await self.inventory()
+            final_info = await self.inventory(**observation_args)
             if scope_session != self.tool_session:
                 raise UpstreamError('Browser session changed during cleanup; preserve original binding')
             self.require_restored_binding(final_info)
