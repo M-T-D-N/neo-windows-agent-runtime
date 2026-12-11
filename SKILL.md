@@ -27,7 +27,9 @@ or change permissions.
 4. On session replacement, reconcile physical targets and task records. Preserve
    ambiguous/other-owned tabs. Do not work around an ownership conflict by opening
    duplicate tabs or claiming another active owner.
-   Start with plain `resume`. If it returns `autoRetiredGroupId`, the old
+   Start with plain `resume`. If it returns `autoRestoredGroupId`, list tabs
+   and reuse the verified restored group. Check any uncertain prior outcome
+   in the service before sending a new action. If it returns `autoRetiredGroupId`, the old
    read-only binding was archived. List tabs for a new receipt and continue.
    A separately authorized application work item can continue while the old
    draft stays protected. Use `workspace_work_item open` with the application's

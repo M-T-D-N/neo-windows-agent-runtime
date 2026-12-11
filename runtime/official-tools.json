@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "server_sha256": "6164db80634dfc870d70baca759d265fc852783f4e5d396834e415ad2d683f09",
+  "server_sha256": "c6128bb2a4d90a23b21a0387e31edb12da57b4dc550d5332108d955dafe4ede3",
   "initialize": {
     "protocolVersion": "2025-06-18",
     "capabilities": {
@@ -119,6 +119,17 @@
               "description": "Internal Workspace resume proof; public callers use workspace_cleanup resume.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "restoreEntries": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": null,
+              "description": "Internal proof of the current navigation entry for each restored target.",
+              "type": [
+                "object",
                 "null"
               ]
             },

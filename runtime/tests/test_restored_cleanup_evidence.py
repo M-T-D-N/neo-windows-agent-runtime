@@ -1,9 +1,12 @@
 """Readonly cleanup must preserve original recovery evidence on a new browser session."""
 import copy,json,os,sys,tempfile,unittest
 from pathlib import Path
+from hashlib import sha256
+import time
 import httpx
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from neo_mcp_bridge import Bridge,SESSION_META_KEY,UpstreamError
+from neo_tab_identity import bind_browser_launch, prepare_browser_launch, record_normal_browser_close, was_normally_closed
 TASK='00000000-0000-4000-8000-000000000001'
 OLD=dict(pageId=1,targetId='original-target',tabId=101,groupId='original-group',windowId=10,url='https://example.com/draft',ownership='mine')
 NEW=dict(pageId=2,targetId='restored-target',tabId=202,groupId='renamed-group',windowId=20,url=OLD['url'],ownership='user',ownerAgentId=None)
@@ -64,6 +67,7 @@ class RestorationEvidenceTests(unittest.IsolatedAsyncioTestCase):
   recovery=dict(prior_group_id='original-group',group_id='renamed-group',pages=[dict(targetId=NEW['targetId'],url=NEW['url'])],reason='Human explicitly selected the restored synthetic group')
   with self.assertRaises(ValueError):b.task_state.save('new-session',[NEW],[NEW_GROUP],recovery=recovery)
   self.assertEqual(path.read_bytes(),before)
+
   owned=dict(NEW,ownership='mine')
   with self.assertRaises(ValueError):b.task_state.save('new-session',[owned,dict(NEW,ownership='other-agent',ownerAgentId='active')],[NEW_GROUP],recovery=recovery)
   self.assertEqual(path.read_bytes(),before)
@@ -120,3 +124,127 @@ class RestorationEvidenceTests(unittest.IsolatedAsyncioTestCase):
   foreign=dict(owned,pageId=4,groupId='outside',ownership='other-agent',ownerAgentId='active')
   with self.assertRaises(ValueError):b.task_state.save('new-session',[owned,second,foreign],[NEW_GROUP,second_group,dict(groupId='outside')],recovery=recovery)
   self.assertEqual(path.read_bytes(),before)
+
+class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_verified_restoration_can_adopt_a_group(self):
+        history_key = '8f7d0208-8e86-4c02-96dc-0c85b161db60'
+        stamp = time.time()
+        previous = (101, stamp - 10)
+        current = (102, stamp + 10)
+        variants = ('verified', 'different_history', 'duplicate_address', 'other_owner',
+                    'no_close_receipt', 'original_missing_at_close', 'original_moved_at_close',
+                    'no_recorded_key', 'native_refuses', 'legacy_native', 'no_native_ack',
+                    'changed_saved_session', 'intervening_launch', 'changed_after_claim', 'duplicate_after_claim')
+        for variant in variants:
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory(
+                    dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as storage:
+                props = {'action': {'enum': ['reclaim_restored']}}
+                if variant != 'legacy_native':
+                    props['restoreEntries'] = {}
+                catalog = {'catalog': {'tools': [{'name': 'tabs', 'inputSchema': {'properties': props}}]}}
+                claimed = False
+                attempts = []
+                navigation_reads = []
+                old = dict(OLD)
+                if variant != 'no_recorded_key':
+                    old['restoreProof'] = {'browser': list(previous),
+                                           'historyKey': sha256(history_key.encode('ascii')).hexdigest()}
+                if variant != 'no_close_receipt':
+                    url_at_close = 'https://example.com/elsewhere' if variant == 'original_moved_at_close' else OLD['url']
+                    captured = [] if variant == 'original_missing_at_close' else [(OLD['targetId'], url_at_close)]
+                    profile = Path(storage) / 'profile'
+                    sessions = profile / 'Default' / 'Sessions'
+                    sessions.mkdir(parents=True)
+                    saved = sessions / 'Session_1'
+                    saved.write_bytes(b'original saved session')
+                    record_normal_browser_close(storage, previous, captured, profile)
+                    if variant == 'changed_saved_session':
+                        saved.write_bytes(b'intervening session')
+                    token = prepare_browser_launch(storage, profile)
+                    if token:
+                        successor = (103, stamp + 5) if variant == 'intervening_launch' else current
+                        self.assertTrue(bind_browser_launch(storage, token, successor))
+
+                def handler(http):
+                    nonlocal claimed
+                    rpc = json.loads(http.content)
+                    call = rpc['params']
+                    args = call['arguments']
+                    meta = {SESSION_META_KEY: 'new-session'}
+                    if call['name'] == 'tabs':
+                        attempts.append(args)
+                        if variant == 'native_refuses':
+                            return httpx.Response(200, json={'id': rpc['id'], 'result': {'_meta': meta,
+                                'isError': True, 'content': [{'type': 'text', 'text': 'Owner changed'}]}})
+                        self.assertEqual(args['restoreEntries'], {NEW['targetId']: history_key})
+                        claimed = True
+                        return httpx.Response(200, json={'id': rpc['id'], 'result': {'_meta': meta,
+                            'content': [{'type': 'text', 'text': ('Verified restored navigation entries and closed task ownership'
+                                if variant != 'no_native_ack' else 'Unverified')} ]}})
+                    elif 'Page.createIsolatedWorld' in args['code']:
+                        navigation_reads.append(args['code'])
+                        changed = variant == 'different_history' or (variant == 'changed_after_claim' and claimed)
+                        key = 'c515ca96-197f-4e03-ac8c-637396322cfb' if changed else history_key
+                        value = ({} if variant == 'duplicate_after_claim' and claimed and 'Browser.getTabs' in args['code']
+                                 else {NEW['targetId']: key})
+                    else:
+                        page = dict(NEW)
+                        if variant == 'other_owner':
+                            page.update(ownership='other-agent', ownerAgentId='other')
+                        if claimed:
+                            page['ownership'] = 'mine'
+                        pages = [page]
+                        if variant == 'duplicate_address':
+                            pages.append(dict(NEW, pageId=7, targetId='duplicate', tabId=207, groupId=None))
+                        value = dict(pages=pages, groups=[NEW_GROUP], targets=[p['targetId'] for p in pages])
+                    return httpx.Response(200, json={'id': rpc['id'], 'result': {'_meta': meta,
+                        'structuredContent': {'ok': True, 'value': value}}})
+
+                bridge = Bridge('http://127.0.0.1:9010/mcp', lambda _: None,
+                                catalog=catalog, state_root=Path(storage) / 'tasks', task_id=TASK,
+                                archive_absent_bindings=variant == 'verified',
+                                restore_evidence_root=storage,
+                                client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+                try:
+                    bridge.task_state.save('old-session', [old], [OLD_GROUP])
+                    bridge.tool_session = 'new-session'
+                    bridge.endpoint_browser = current
+                    if variant == 'verified':
+                        info = await bridge.prepare_task(allow_expired=True, auto_guard=object())
+                        self.assertEqual([a['action'] for a in attempts], ['reclaim_restored'])
+                        self.assertEqual(info['autoRestoredGroupId'], NEW['groupId'])
+                        self.assertEqual(bridge.task_state.record['pages'][0]['targetId'], NEW['targetId'])
+                        self.assertEqual(bridge.task_state.record['pages'][0]['restoreProof']['browser'], list(current))
+                    else:
+                        with self.assertRaises(UpstreamError):
+                            await bridge.prepare_task(allow_expired=True, auto_guard=object())
+                        self.assertEqual(len(attempts), int(variant in ('native_refuses', 'no_native_ack', 'changed_after_claim', 'duplicate_after_claim')))
+                        self.assertEqual(bridge.task_state.record['pages'][0]['targetId'], OLD['targetId'])
+                    self.assertEqual(bool(navigation_reads), variant in ('verified', 'different_history', 'native_refuses', 'no_native_ack', 'changed_after_claim', 'duplicate_after_claim'))
+                finally:
+                    await bridge.close()
+
+
+class BrowserCloseReceiptTests(unittest.TestCase):
+    def test_exact_single_successor_and_legacy_receipt_rejected(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as root:
+            profile = Path(root) / 'profile'
+            sessions = profile / 'Default' / 'Sessions'
+            sessions.mkdir(parents=True)
+            (sessions / 'Session_1').write_bytes(b'saved')
+            previous = (11, time.time() - 60)
+            next_browser = (12, time.time() + 10)
+            later = (13, time.time() + 20)
+            targets = [(OLD['targetId'], OLD['url'])]
+            self.assertTrue(record_normal_browser_close(root, previous, targets, profile))
+            self.assertFalse(was_normally_closed(root, previous, next_browser, *targets[0]))
+            token = prepare_browser_launch(root, profile)
+            self.assertIsNotNone(token)
+            self.assertIsNone(prepare_browser_launch(root, profile))
+            self.assertTrue(bind_browser_launch(root, token, next_browser))
+            self.assertFalse(bind_browser_launch(root, token, later))
+            self.assertTrue(was_normally_closed(root, previous, next_browser, *targets[0]))
+            self.assertFalse(was_normally_closed(root, previous, later, *targets[0]))
+            receipt = Path(root) / 'normal-browser-closes.json'
+            receipt.write_text(json.dumps([json.loads(receipt.read_text(encoding='utf-8'))]), encoding='utf-8')
+            self.assertFalse(was_normally_closed(root, previous, next_browser, *targets[0]))

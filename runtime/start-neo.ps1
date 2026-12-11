@@ -216,6 +216,12 @@ try {
         $arguments+='--disable-browseros-server-updater'
     }
     $env:WORKSPACE_NEO_DIRECT_RECOVERY=$null
+    $neoPython=$plan.python_executable
+    $restoreHelper=Join-Path $PSScriptRoot 'neo_tab_identity.py'
+    $restorePlan=Join-Path $PSScriptRoot 'runtime-plan.json'
+    $restoreToken=& $neoPython -B -X utf8 $restoreHelper prepare $restorePlan
+    if($LASTEXITCODE -or $restoreToken -cnotmatch '^[0-9a-f]{32}$'){$restoreToken=$null}
+    if($restoreToken){$arguments+="--workspace-neo-restore-launch=$restoreToken"}
     if($Background){
         # STARTUPINFO supplies SW_SHOWMINNOACTIVE without foreground input.
         $launch=[pscustomobject]@{
@@ -225,7 +231,7 @@ try {
             log=$browserLog
         } | ConvertTo-Json -Depth 4 -Compress
         $OutputEncoding=[Text.UTF8Encoding]::new($false)
-        $launchPid=$launch | & $plan.python_executable -B -X utf8 (Join-Path $PSScriptRoot 'neo_background_launch.py')
+        $launchPid=$launch | & $neoPython -B -X utf8 (Join-Path $PSScriptRoot 'neo_background_launch.py')
         if($LASTEXITCODE -ne 0 -or "$launchPid" -notmatch '^\d+$'){throw 'Background Neo launch failed'}
         $p=[pscustomobject]@{Id=[int]$launchPid}
     } else {
@@ -241,6 +247,10 @@ try {
         Start-Sleep -Milliseconds 100
     } while([DateTime]::UtcNow -lt $deadline)
     if(-not $running.Count){throw 'neo launch returned without a dedicated browser process'}
+    if($restoreToken -and @($running | Where-Object ProcessId -eq $p.Id).Count -eq 1){
+        & $neoPython -B -X utf8 $restoreHelper bind $restorePlan --pid $p.Id --token $restoreToken
+        if($LASTEXITCODE){Write-Warning 'Neo is running; automatic restoration evidence was not bound'}
+    }
     & (Join-Path $PSScriptRoot 'ensure-neo-mcp.ps1') -WaitForManagedStartup | Out-Null
     if($Show){Show-DedicatedBrowser $running}
     [pscustomobject]@{started=$p.Id;profile=$plan.profile_root;serverState=$state;intent='Persistent dedicated agent browser'}

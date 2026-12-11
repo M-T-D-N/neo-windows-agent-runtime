@@ -1,6 +1,7 @@
 """Quit the verified dedicated Neo after its server has durably drained sessions."""
 import argparse
 import base64
+from collections import Counter
 from contextlib import closing, contextmanager
 import json
 import os
@@ -18,6 +19,7 @@ import psutil
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
 from neo_operation_boundary import OperationBoundary
+from neo_tab_identity import record_normal_browser_close
 from neo_transport import verified_backend_context
 from process_environment import build_environment
 
@@ -156,12 +158,71 @@ def browser_socket(http, address, browser):
     return ws
 
 
+@contextmanager
+def browser_launch_boundary(plan):
+    """Serialize verified shutdown evidence with the standard launcher's mutex."""
+    import ctypes
+    from ctypes import wintypes
+
+    if plan.get('runtime_mode') == 'DIRECT_LOOPBACK':
+        name = r'Local\NeoAgent.' + plan['installation_id']
+    else:
+        name = r'Local\Workspace.BrowserOSNeo.DedicatedProfile'
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    kernel.ReleaseMutex.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.CreateMutexW(None, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    acquired = False
+    try:
+        result = kernel.WaitForSingleObject(handle, 15_000)
+        if result == 0x102:
+            raise TimeoutError('Dedicated Neo launcher is busy; preserve browser and task state')
+        if result not in (0, 0x80):  # Signaled or abandoned by the former owner.
+            raise ctypes.WinError(ctypes.get_last_error())
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            kernel.ReleaseMutex(handle)
+        kernel.CloseHandle(handle)
+
+
 def stop_preserving_tabs(plan):
     with OperationBoundary(Path(plan['ledger_root']) / 'browser-operations.lock', exclusive=True, timeout=8):
         return _stop_under_boundary(plan)
 
 
+def unique_live_targets(http, address):
+    try:
+        response = http.get(address + '/json/list', timeout=2)
+        response.raise_for_status()
+        data = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+        return None
+    pages = [row for row in data if row.get('type') == 'page']
+    if any(not isinstance(row.get('id'), str) or not re.fullmatch(r'[0-9A-Fa-f]{32}', row['id'])
+           or not isinstance(row.get('url'), str) for row in pages):
+        return None
+    urls = Counter(row['url'] for row in pages)
+    return [(row['id'], row['url']) for row in pages if urls[row['url']] == 1]
+
+
 def _stop_under_boundary(plan):
+    with browser_launch_boundary(plan):
+        return _stop_with_launcher_excluded(plan)
+
+
+def _stop_with_launcher_excluded(plan):
     endpoint, browser, server = ownership(plan)
     backend = endpoint.removesuffix('/mcp')
     cdp_port = plan.get('cdp_port', 9111)
@@ -189,6 +250,9 @@ def _stop_under_boundary(plan):
             raise RuntimeError('Browser connection changed after server drain')
         with database(plan) as db:
             verify_drained(db, active)
+        unique_targets = unique_live_targets(http, cdp)
+        if browser_socket(http, cdp, browser) != socket:
+            raise RuntimeError('Browser connection changed before quit')
         # Chromium can replace its exited sidecar. That must not authorize any
         # new work during this maintenance boundary. A live local session above
         # blocks closure, and supported MCP clients wait at the profile-wide lock.
@@ -213,10 +277,18 @@ def _stop_under_boundary(plan):
             if time.monotonic() >= deadline:
                 raise RuntimeError('Dedicated runtime port still has a listener after quit')
             time.sleep(0.1)
+        recorded_close = unique_targets is not None
+        try:
+            if recorded_close:
+                recorded_close = record_normal_browser_close(
+                    plan['ledger_root'], (browser['pid'], browser['create_time']),
+                    unique_targets, plan['profile_root'])
+        except (OSError, ValueError):
+            recorded_close = False
         return {'browserClosed': True, 'drainedSessions': len(active),
                 'browserPid': browser['pid'], 'serverPid': server['pid'],
                 'browserExitCode': browser_exit, 'serverExitCode': server_exit,
-                'dispatchStatus': close.returncode}
+                'dispatchStatus': close.returncode, 'restoreEvidenceRecorded': recorded_close}
 
 
 if __name__ == '__main__':

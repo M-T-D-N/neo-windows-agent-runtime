@@ -165,8 +165,12 @@ or treats matching URLs as ownership.
 After a backend-only restart, `workspace_cleanup resume` can reclaim the original
 physical tabs without manual selection when the previous claim, exact group
 membership and current owner checks agree. Close disposable tabs individually
-after checking for pending or unsaved work. A different physical tab still needs
-the explicit restored-group procedure and evidence of a normal shutdown.
+after checking for pending or unsaved work. After a verified normal stop and the next managed launch, plain
+`workspace_cleanup resume` can recover a group whose physical tab IDs changed.
+The launcher binds the saved session fingerprint to that exact next process.
+The server checks the full physical inventory and browser navigation entries
+before committing ownership. Legacy, ambiguous, and unverified histories remain
+on the explicit recovery path. Verify uncertain submissions at the service.
 
 To stop the dedicated browser when it is safe to interrupt, run
 `.venv\Scripts\python.exe -B -X utf8 runtime\stop-neo.py --confirmed-safe`

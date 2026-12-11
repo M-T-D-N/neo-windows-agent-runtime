@@ -1,0 +1,284 @@
+--- a/apps/claw-server-rust/src/api/mcp/effects/expired_recovery.rs
++++ b/apps/claw-server-rust/src/api/mcp/effects/expired_recovery.rs
+@@ -20,6 +20,8 @@
+     prior_group_id: Option<String>,
+     #[serde(default)]
+     prior: Option<Vec<browseros_mcp::tools::tabs::PriorRecoveryTab>>,
++    #[serde(default, rename = "restoreEntries")]
++    restore_entries: Option<BTreeMap<String, String>>,
+ }
+ 
+ async fn original_absent(
+@@ -181,6 +183,85 @@
+     Ok(pages)
+ }
+ 
++/// Read Chromium's actual top-level navigation entry in an isolated world.
++async fn verify_restore_entries(
++    browser: &BrowserSession,
++    pages: &[PageInfo],
++    entries: &BTreeMap<String, String>,
++) -> Result<(), String> {
++    let connection = browser.connection();
++    let epoch = connection.connection_epoch();
++    let mut checked = BTreeSet::new();
++    for page in pages {
++        let target = page.target_id.as_str();
++        if !checked.insert(target) {
++            continue;
++        }
++        let expected = entries.get(target).ok_or("Missing restored navigation entry")?;
++        let attached = browser.cdp("Target.attachToTarget",
++            json!({"targetId": target, "flatten": true}), None)
++            .await.map_err(|e| e.to_string())?;
++        let session = attached["sessionId"].as_str().filter(|id| !id.is_empty())
++            .ok_or("Restored target attachment unavailable")?;
++        let id = browseros_core::SessionId::from(session);
++        let verified = async {
++            let frames = browser.cdp("Page.getFrameTree", json!({}), Some(&id)).await
++                .map_err(|e| e.to_string())?;
++            let frame = frames.pointer("/frameTree/frame/id").and_then(Value::as_str)
++                .filter(|id| !id.is_empty()).ok_or("Restored top frame unavailable")?;
++            let world = browser.cdp("Page.createIsolatedWorld",
++                json!({"frameId": frame, "worldName": "workspace-neo-restore-validation"}), Some(&id))
++                .await.map_err(|e| e.to_string())?;
++            let context = world.get("executionContextId").and_then(Value::as_i64)
++                .ok_or("Restored isolated world unavailable")?;
++            let result = browser.cdp("Runtime.evaluate", json!({
++                "contextId": context,
++                "returnByValue": true,
++                "expression": "({key: globalThis.navigation?.currentEntry?.key, url: location.href, top: window === top})",
++            }), Some(&id)).await.map_err(|e| e.to_string())?;
++            let state = result.pointer("/result/value").ok_or("Restored navigation unavailable")?;
++            if result.get("exceptionDetails").is_some()
++                || state["top"].as_bool() != Some(true)
++                || state["url"].as_str() != Some(page.url.as_str())
++                || !state["key"].as_str().is_some_and(|key| key.eq_ignore_ascii_case(expected))
++            {
++                return Err::<(), String>("Restored navigation entry changed before ownership commit".into());
++            }
++            Ok(())
++        }.await;
++        let detached = browser.cdp("Target.detachFromTarget", json!({"sessionId": session}), None).await;
++        verified?;
++        detached.map_err(|e| e.to_string())?;
++    }
++    let physical = browser.cdp("Browser.getTabs", json!({"includeHidden": true}), None)
++        .await.map_err(|e| e.to_string())?;
++    let rows = physical.get("tabs").and_then(Value::as_array)
++        .ok_or("Complete native tab inventory unavailable")?;
++    if rows.iter().any(|row| row["url"].as_str().is_none()
++        || row["targetId"].as_str().is_none_or(|target| target.is_empty())
++        || row["tabId"].as_i64().is_none())
++    {
++        return Err("Complete native tab inventory is invalid".into());
++    }
++    for page in pages {
++        let matches: Vec<_> = rows.iter()
++            .filter(|row| row["url"].as_str() == Some(page.url.as_str()))
++            .collect();
++        let [member] = matches.as_slice() else {
++            return Err("Restored navigation URL is absent or duplicated".into());
++        };
++        if member["targetId"].as_str() != Some(page.target_id.as_str())
++            || member["tabId"].as_i64() != Some(page.tab_id.0)
++        {
++            return Err("Restored navigation physical identity changed".into());
++        }
++    }
++    if connection.connection_epoch() != epoch {
++        return Err("Browser connection changed during restored navigation proof".into());
++    }
++    Ok(())
++}
++
+ pub async fn reclaim(call: &ToolCall) -> ToolResult {
+     if !crate::config::workspace_manual_tab_cleanup() {
+         return ToolResult::error("Workspace expired-task recovery is not enabled");
+@@ -251,6 +332,17 @@
+         } else if request.prior.is_some() || request.prior_group_id.is_some() {
+             return Err("Restored proof fields require explicit restored recovery".into());
+         }
++        let restore_entries = request.restore_entries;
++        if let Some(entries) = &restore_entries {
++            if !restored || entries.len() != expected.len()
++                || !entries.keys().all(|target| expected.contains_key(target))
++                || !entries.values().all(|entry| uuid::Uuid::parse_str(entry)
++                    .is_ok_and(|id| id.to_string() == *entry))
++            {
++                return Err("Incomplete or invalid restored navigation proof".into());
++            }
++        }
++        let verify_entries = restore_entries.is_some();
+         let identity = call
+             .identity
+             .as_ref()
+@@ -298,7 +390,11 @@
+                         original_absent(&browser_check, &prior_group, &group_check, &prior_targets)
+                             .await?;
+                     }
+-                    exact_group(&browser_check, &group_check, &expected).await
++                    let current = exact_group(&browser_check, &group_check, &expected).await?;
++                    if let Some(entries) = &restore_entries {
++                        verify_restore_entries(&browser_check, &current, entries).await?;
++                    }
++                    Ok::<_, String>(current)
+                 })
+                 .await
+                 .map_err(|_| "Recovery physical validation timed out".to_string())??;
+@@ -349,8 +445,13 @@
+                 .await?;
+         }
+         Ok::<_, String>(ToolResult::text(
+-            "Verified closed task ownership restored without page changes",
++            if verify_entries {
++                "Verified restored navigation entries and closed task ownership"
++            } else {
++                "Verified closed task ownership restored without page changes"
++            },
+             Some(json!({"action":request.action,"groupId":request.group_id,
++                "restoreEntriesVerified":verify_entries,
+                 "pages":pages.iter().map(|p|p.page_id.0).collect::<Vec<_>>()})),
+         ))
+     };
+@@ -382,6 +483,7 @@
+         restored: AtomicBool,
+         original_still_present: AtomicBool,
+         corrupt_inventory: AtomicUsize,
++        restore_proof_fixture: AtomicUsize,
+     }
+     impl CdpConnection for MetadataBrowser {
+         fn send_raw_json<'a>(
+@@ -437,6 +539,21 @@
+                         "isLoading":false,"loadProgress":1.0,"isPinned":false,"isHidden":false,"windowId":1,"index":0,
+                         "groupId":group}}))
+                     }
++                    "Target.attachToTarget" if self.restore_proof_fixture.load(Ordering::SeqCst) > 0 =>
++                        Ok(json!({"sessionId": "restore-check"})),
++                    "Target.detachFromTarget" if self.restore_proof_fixture.load(Ordering::SeqCst) > 0 =>
++                        Ok(json!({})),
++                    "Page.getFrameTree" if self.restore_proof_fixture.load(Ordering::SeqCst) > 0 =>
++                        Ok(json!({"frameTree":{"frame":{"id":"top"}}})),
++                    "Page.createIsolatedWorld" if self.restore_proof_fixture.load(Ordering::SeqCst) > 0 =>
++                        Ok(json!({"executionContextId":5})),
++                    "Runtime.evaluate" if self.restore_proof_fixture.load(Ordering::SeqCst) > 0 =>
++                        Ok(json!({"result":{"value":{"key": if self.restore_proof_fixture.load(Ordering::SeqCst) == 2 { OTHER_ENTRY } else { RESTORE_ENTRY },
++                             "url":"https://example.com/editor","top":true}}})),
++                    "Browser.getTabs" if self.restore_proof_fixture.load(Ordering::SeqCst) == 3
++                        && _params["includeHidden"] == true =>
++                        Ok(json!({"tabs":[{"tabId":tab,"targetId":target,"url":"https://example.com/editor"},
++                            {"tabId":309,"targetId":"other-hidden","url":"https://example.com/editor"}]})),
+                     "Browser.getTabs" => Ok(json!({"tabs":[{"tabId":tab,"targetId":target,
+                         "url":if reads>=self.change_url_after.load(Ordering::SeqCst){"https://example.com/changed"}else{"https://example.com/editor"},"title":"unfinished editor","isActive":false,
+                         "isLoading":false,"loadProgress":1.0,"isPinned":false,"isHidden":false,"windowId":1,"index":0,
+@@ -492,6 +609,7 @@
+             restored: AtomicBool::new(false),
+             original_still_present: AtomicBool::new(false),
+             corrupt_inventory: AtomicUsize::new(0),
++            restore_proof_fixture: AtomicUsize::new(0),
+         });
+         let browser = BrowserSession::new(recorder.clone(), BrowserSessionHooks::default());
+         let page = browser.pages.list().await?.remove(0);
+@@ -562,6 +680,34 @@
+             "prior":[{"tabId":101,"targetId":"writer-target","url":"https://example.com/editor"}],
+             "expected":[{"targetId":"restored-target","url":"https://example.com/editor"}]});
+         Ok((call, recorder))
++    }
++
++    const RESTORE_ENTRY: &str = "7d669893-a021-45bf-be41-00b7a520314b";
++    const OTHER_ENTRY: &str = "34cea696-ffba-46c9-ae2b-5a00016d4948";
++
++    #[tokio::test]
++    async fn auto_restored_entry_and_hidden_urls_are_validated_inside_native_claim() -> anyhow::Result<()> {
++        for failure in [0, 1, 2] {
++            let (mut call, recorder) = restored_fixture("closed", Some("server shutdown"), true, false).await?;
++            recorder.restore_proof_fixture.store(failure + 1, Ordering::SeqCst);
++            call.raw_args["restoreEntries"] = json!({"restored-target": RESTORE_ENTRY});
++            let result = reclaim_enabled(&call).await;
++            let browser = call.browser_session.as_ref().unwrap();
++            let page = browser.pages.list().await?.remove(0);
++            let owner = call.state.sessions.ownership().owner_of_page(&page.page_id).await;
++            assert_eq!(call.state.session_tabs.list_open_session_tabs(&[call.session_id.as_str().into()])
++                .await?.len(), if failure == 0 { 1 } else { 0 });
++            if failure == 0 {
++                assert!(!result.is_error, "{result:?}");
++                assert_eq!(result.structured_content.unwrap()["restoreEntriesVerified"], true);
++                assert!(owner.is_some());
++            } else {
++                assert!(result.is_error, "{result:?}");
++                assert!(owner.is_none(), "Rejected automatic recovery changed ownership");
++                assert!(format!("{result:?}").contains(if failure == 1 {"entry changed"} else {"duplicated"}));
++            }
++        }
++        Ok(())
+     }
+ 
+     #[tokio::test]
+--- a/apps/claw-server-rust/src/db/session_tabs.rs
++++ b/apps/claw-server-rust/src/db/session_tabs.rs
+@@ -143,9 +143,10 @@
+ 
+     /// Restored tabs are new physical incarnations. Revalidate the old complete
+     /// final claim batch and reject any prior claim on a current target.
+-    pub async fn record_restored_recovery(&self, prior_session: &str, current_session: &str,
++    pub async fn record_restored_recovery<F>(&self, prior_session: &str, current_session: &str,
+         current_owner: &str, old_owner: &str, client: &str,
+-        prior_tabs: &[(i64,String)], current_tabs: &[(i64,String)]) -> AppResult<bool> {
++        prior_tabs: &[(i64,String)], current_tabs: &[(i64,String)], validate: F) -> AppResult<bool>
++    where F: std::future::Future<Output = Result<(), String>> {
+         let txn=self.db.connection().begin().await?;
+         if closed_owner_in(&txn,prior_session,prior_tabs,RecoveryProof::Restored).await?
+             != Some((old_owner.to_owned(),client.to_owned())) {return Ok(false)}
+@@ -162,6 +163,13 @@
+                 id:NotSet,session_id:Set(current_session.to_owned()),agent_id:Set(current_owner.to_owned()),
+                 tab_id:Set(*tab),opened_target_id:Set(Some(target.clone())),claimed_at:Set(claimed),released_at:Set(None),
+             }).exec(&txn).await?;
++        }
++        // The write set is still private and the in-memory ownership writer
++        // is held by the caller. Validate last so a failed observation leaves
++        // neither a committed SQL claim nor an in-memory owner.
++        if let Err(reason) = validate.await {
++            txn.rollback().await?;
++            return Err(crate::error::AppError::bad_request(reason));
+         }
+         txn.commit().await?;
+         Ok(true)
+--- a/apps/claw-server-rust/src/services/sessions/manager.rs
++++ b/apps/claw-server-rust/src/services/sessions/manager.rs
+@@ -531,11 +531,12 @@
+                 if current.client_name()!=client || live.values().any(|s|s.convo_id()==&owner) {
+                     return Err("Original owner is active or from another client".into());
+                 }
+-                validate_physical.await?;
+-                if cancel.is_cancelled() {return Err("Recovery cancelled before commit".into())}
+                 if !registry.session_tabs.record_restored_recovery(prior_session.as_str(),current_session.as_str(),
+-                    current.convo_id().as_str(),owner.as_str(),&client,&prior_tabs,&current_tabs)
+-                    .await.map_err(|e|e.to_string())? {return Err("Restored claim changed before commit".into())}
++                    current.convo_id().as_str(),owner.as_str(),&client,&prior_tabs,&current_tabs,async {
++                        validate_physical.await?;
++                        if cancel.is_cancelled() {return Err("Recovery cancelled before commit".into())}
++                        Ok(())
++                    }).await.map_err(|e|e.to_string())? {return Err("Restored claim changed before commit".into())}
+                 Ok(())
+             }).await?;
+             Ok(())
+--- a/crates/browseros-mcp/src/tools/tabs.rs
++++ b/crates/browseros-mcp/src/tools/tabs.rs
+@@ -6,6 +6,7 @@
+ use schemars::JsonSchema;
+ use serde::Deserialize;
+ use serde_json::{Value, json};
++use std::collections::BTreeMap;
+ 
+ const DESCRIPTION: &str = "\
+ Manage browser tabs: list open pages (with their page ids), show the active page, \
+@@ -81,6 +82,9 @@
+     prior_group_id: Option<String>,
+     #[serde(default)]
+     prior: Option<Vec<PriorRecoveryTab>>,
++    /// Internal proof of the current navigation entry for each restored target.
++    #[serde(default, rename = "restoreEntries")]
++    _restore_entries: Option<BTreeMap<String, String>>,
+ }
+ 
+ pub fn definition() -> crate::framework::ToolDef {

@@ -130,7 +130,7 @@ class TaskState:
                        if item.get('binding') and item.get('state') != 'closed'}
         mine = {p['targetId']: p for p in pages if p.get('ownership') == 'mine' and
                 p.get('targetId') and p['targetId'] not in independent}
-        keys = ('targetId', 'tabId', 'groupId', 'windowId', 'url')
+        keys = ('targetId', 'tabId', 'groupId', 'windowId', 'url', 'restoreProof')
         selected = [{k:p[k] for k in keys if k in p} for p in mine.values()]
         for page in selected:
             if credential_bearing_url(page['url']):

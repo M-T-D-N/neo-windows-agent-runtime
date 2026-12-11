@@ -75,7 +75,7 @@ from process_environment import build_environment
 from workspace_storage import atomic_write_text
 from neo_cleanup import CleanupPolicy, TOOL as CLEANUP_TOOL, TOOL_NAME as CLEANUP_TOOL_NAME, has_pending_cleanup
 from neo_task_state import TaskState
-from neo_tab_identity import credential_bearing_url, other_owner
+from neo_tab_identity import credential_bearing_url, other_owner, was_normally_closed
 import neo_work_items
 from neo_transport import BrowserRecordStale, OwnedEndpointTransition
 
@@ -236,7 +236,7 @@ class Bridge:
     def __init__(self, endpoint: str, emit: Callable[[dict], None], *, client=None,
                  starter=None, startup_seconds: float = 45, catalog=None, state_root=None, task_id=None,
                  backend_resolver=None, endpoint_guard=None, browser_generation=None, work_item_authorities=None,
-                 archive_absent_bindings=False):
+                 archive_absent_bindings=False, restore_evidence_root=None):
         address = urlsplit(endpoint)
         if (address.scheme != "http" or address.hostname != "127.0.0.1"
                 or address.path != "/mcp" or address.username or address.password
@@ -279,6 +279,7 @@ class Bridge:
         self.task_state = TaskState(state_root) if state_root else None
         self.work_item_authorities = work_item_authorities or {}
         self.archive_absent_bindings = archive_absent_bindings is True
+        self.restore_evidence_root = restore_evidence_root
         self.task_prepared = False
         self.execution_id = os.environ.get('WORKSPACE_NEO_EXECUTION_ID')
         if task_id and self.task_state:
@@ -826,6 +827,120 @@ class Bridge:
                               nextStep=result['nextStep'] + ' Check the service record for any unconfirmed prior action. Never replay it.')
             return result
 
+    async def read_restoration_keys(self, pages, *, unique_addresses=False):
+        if not pages:
+            return {}
+        address_check = '''
+        const physical=(await browser.cdp("Browser.getTabs",{includeHidden:true})).tabs;
+        if(!Array.isArray(physical) || tabs.some(tab => {
+            const matching=physical.filter(page => page.url === tab.url);
+            return matching.length !== 1 || matching[0].targetId !== tab.targetId;
+        })) return {};
+        ''' if unique_addresses else ''
+        code = 'const tabs=' + json.dumps(pages) + ';' + address_check + '''
+        const proofs={};
+        for(const tab of tabs){
+            if(!tab.url.startsWith("https://") && !tab.url.startsWith("http://")) continue;
+            try {
+                const page=browser.page(tab.pageId);
+                const frame=(await page.cdp("Page.getFrameTree","{}")).frameTree.frame.id;
+                const world=await page.cdp("Page.createIsolatedWorld",JSON.stringify({
+                    frameId:frame,worldName:"workspace-neo-restore-observation"}));
+                const response=await page.cdp("Runtime.evaluate",JSON.stringify({
+                    contextId:world.executionContextId,returnByValue:true,
+                    expression:"({key: globalThis.navigation?.currentEntry?.key, url: location.href, top: window === top})"}));
+                const observed=response.result.value;
+                if(observed?.top && observed.url===tab.url && typeof observed.key==="string")
+                    proofs[tab.targetId]=observed.key;
+            } catch (_) { /* A missing or suspended document has no proof. */ }
+        } return proofs;'''
+        try:
+            result = await self.internal_tool('run', {'code': code, 'timeout': 6_000},
+                                              observation_session=self.tool_session)
+        except (EndpointIdentityError, ObservationSessionChanged):
+            raise
+        except UpstreamError:
+            return {}
+        data = result.get('structuredContent') or {}
+        value = data.get('value')
+        if data.get('ok') is not True or not isinstance(value, dict):
+            return {}
+        return {target: value[target].lower()
+                for target in {p['targetId'] for p in pages}
+                if isinstance(value.get(target), str)
+                and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value[target])}
+
+    async def attach_restoration_proofs(self, info, *, unique_addresses=False):
+        if self.restore_evidence_root is None or not isinstance(self.endpoint_browser, tuple):
+            return
+        generation = list(self.endpoint_browser)
+        prior = {p['targetId']: p for p in self.task_state.record.get('pages', [])}
+        independent = {item['binding']['targetId'] for item in self.task_state.record.get('work_items', {}).values()
+                       if item.get('binding') and item.get('state') != 'closed'}
+        eligible = [p for p in info['pages'] if p.get('ownership') == 'mine'
+                    and p.get('targetId') and p.get('groupId') and type(p.get('pageId')) is int
+                    and p['targetId'] not in independent
+                    and p.get('url', '').startswith(('https://', 'http://'))
+                    and not credential_bearing_url(p['url'])]
+        known = {}
+        missing = {}
+        for page in eligible:
+            target = page['targetId']
+            previous = prior.get(target, {})
+            proof = previous.get('restoreProof')
+            if isinstance(proof, dict) and proof.get('browser') == generation and previous.get('url') == page['url']:
+                known[target] = proof
+            else:
+                missing[target] = {key: page[key] for key in ('targetId', 'url', 'pageId')}
+        new = await self.read_restoration_keys(list(missing.values()), unique_addresses=unique_addresses)
+        known.update({target: {'browser': generation, 'historyKey': sha256(key.encode('ascii')).hexdigest()}
+                      for target, key in new.items()})
+        for page in eligible:
+            if page['targetId'] in known:
+                page['restoreProof'] = known[page['targetId']]
+
+    async def automatic_restoration(self, missing, info):
+        if (self.restore_evidence_root is None or not isinstance(self.endpoint_browser, tuple)
+                or len(missing) != 1 or len(missing[0]['candidates']) != 1):
+            return None
+        prior_group = missing[0]['priorGroupId']
+        candidate = missing[0]['candidates'][0]
+        if candidate['blockedByOwner']:
+            return None
+        old = [p for p in self.task_state.record['pages'] if p.get('groupId') == prior_group]
+        targets = {p['targetId']:p['url'] for p in candidate['pages']}
+        if len(targets) != len(old) or len(set(targets.values())) != len(targets):
+            return None
+        # Reject even an ungrouped parallel tab at the same address or a
+        # conflicting alias, before asking the native server for ownership.
+        aliases = [p for p in info['pages'] if p.get('url') in targets.values() or p.get('targetId') in targets]
+        if (any(p.get('targetId') not in targets or p.get('url') != targets[p['targetId']]
+                or p.get('ownership') != 'user' or p.get('ownerAgentId') is not None
+                or p.get('groupId') != candidate['groupId'] for p in aliases)
+                or set(info.get('targets') or ()) & {p['targetId'] for p in old}):
+            return None
+        proof_by_url = {}
+        for page in old:
+            proof = page.get('restoreProof')
+            if (not isinstance(proof, dict) or not isinstance(proof.get('historyKey'), str)
+                    or not was_normally_closed(self.restore_evidence_root, proof.get('browser'),
+                                               self.endpoint_browser, page['targetId'], page['url'])):
+                return None
+            proof_by_url[page['url']] = proof['historyKey']
+        if len(proof_by_url) != len(old) or len(set(proof_by_url.values())) != len(old):
+            return None
+        unique = {p['targetId']: p for p in aliases if type(p.get('pageId')) is int}
+        if set(unique) != set(targets):
+            return None
+        pages = [{key: p[key] for key in ('targetId', 'url', 'pageId')} for p in unique.values()]
+        actual = await self.read_restoration_keys(pages, unique_addresses=True)
+        if ({target: sha256(key.encode('ascii')).hexdigest() for target, key in actual.items()}
+                != {target: proof_by_url[url] for target, url in targets.items()}):
+            return None
+        selection = dict(prior_group_id=prior_group, group_id=candidate['groupId'], pages=candidate['pages'],
+                         reason='Verified normal browser close and matching restored navigation history')
+        return selection, actual
+
     async def prepare_task(self, *, claim=True, recovery=None, allow_expired=False, auto_guard=None):
         if not self.task_state:
             return
@@ -833,17 +948,25 @@ class Bridge:
             raise UpstreamError('Bind the actual task UUID with workspace_cleanup begin before browser work')
         info = await self.inventory()
         self.task_state.checkpoint_session(self.tool_session)
+        tabs_schema = next((tool.get('inputSchema',{}) for tool in self.catalog['catalog']['tools'] if tool.get('name')=='tabs'), {})
+        actions = tabs_schema.get('properties',{}).get('action',{}).get('enum',[])
+        missing = []
+        restore_entries = None
+        if 'reclaim_restored' in actions:
+            missing = self.task_state.restored_candidates(info['pages'], info['groups'], native_targets=info.get('targets'))
+            if (recovery is None and auto_guard is not None and claim
+                    and 'restoreEntries' in tabs_schema.get('properties', {})):
+                automatic = await self.automatic_restoration(missing, info)
+                if automatic:
+                    recovery, restore_entries = automatic
         if auto_guard is not None and recovery is None:
             retired = await self.auto_retire_missing_group(info, auto_guard)
             if retired:
                 return retired
-        tabs_schema = next((tool.get('inputSchema',{}) for tool in self.catalog['catalog']['tools'] if tool.get('name')=='tabs'), {})
-        actions = tabs_schema.get('properties',{}).get('action',{}).get('enum',[])
         expired = {r['groupId']:r for r in self.task_state.expired_recovery(info['pages'], info['groups'])}
         candidates, conflicts = self.task_state.reconciliation(info['pages'], info['groups'], recovery=recovery,
             allow_expired=claim and allow_expired and 'reclaim_expired' in actions, native_targets=info.get('targets'))
         if 'reclaim_restored' in actions:
-            missing = self.task_state.restored_candidates(info['pages'], info['groups'], native_targets=info.get('targets'))
             if any(recovery is None or item['priorGroupId'] != recovery['prior_group_id'] for item in missing):
                 hint = ('With direct authorization to give up a specific old binding, '
                         'use retire for a group proven absent, or abandon to archive the old binding '
@@ -902,7 +1025,17 @@ class Bridge:
                     pages=[dict(targetId=t,url=p['url']) for t,p in members.items()],
                     reason='Exact legacy native adoption completed and revalidated'))
             if restored is not None and group_id == restored['groupId']:
-                await self.internal_tool('tabs',dict(action='reclaim_restored',**restored))
+                arguments = dict(action='reclaim_restored', **restored)
+                if restore_entries:
+                    arguments['restoreEntries'] = restore_entries
+                    result = await self.internal_tool('tabs', arguments, observation_session=self.tool_session)
+                    # tabs has no output schema, so the native wire layer only retains text.
+                    if not any(item.get('type') == 'text' and item.get('text') ==
+                               'Verified restored navigation entries and closed task ownership'
+                               for item in result.get('content', []) if isinstance(item, dict)):
+                        raise UpstreamError('Native restored navigation proof unconfirmed; preserve prior binding')
+                else:
+                    await self.internal_tool('tabs', arguments)
                 info = await self.inventory()
                 expected = {p['targetId']:p['url'] for p in restored['expected']}
                 aliases = [p for p in info['pages'] if p.get('targetId') in expected]
@@ -965,8 +1098,17 @@ class Bridge:
                 native_targets=info.get('targets'))
             if remaining or conflicts:
                 raise UpstreamError('Selected group recovery remains unverified; preserve prior bindings')
+        await self.attach_restoration_proofs(info, unique_addresses=bool(restore_entries))
+        if restore_entries:
+            verified = {p['targetId']: (p.get('restoreProof') or {}).get('historyKey')
+                        for p in info['pages'] if p['targetId'] in restore_entries}
+            if verified != {target: sha256(key.encode('ascii')).hexdigest()
+                            for target, key in restore_entries.items()}:
+                raise UpstreamError('Restored navigation or URL uniqueness changed after native ownership validation; preserve prior binding')
         self.task_state.save(self.tool_session, info['pages'], info['groups'], native_targets=info.get('targets'), recovery=recovery, native_recoveries=native_recoveries)
         self.task_prepared = True
+        if restore_entries:
+            info['autoRestoredGroupId'] = recovery['group_id']
         return info
 
     async def remember_task(self, *, info=None):
@@ -982,6 +1124,7 @@ class Bridge:
                 self.task_state.record['execution_id'] = self.execution_id
             self.task_state.record['review_required'] = list(self.cleanup.review_required)
             self.task_state.record['used_tabs'] = list(self.cleanup.used.values())
+            await self.attach_restoration_proofs(info)
             self.task_state.save(self.tool_session, info['pages'], info['groups'], self.cleanup.retained.items(), native_targets=info.get('targets'))
             return info
 
@@ -1285,6 +1428,7 @@ class Bridge:
                         properties.pop('expected', None)
                         properties.pop('priorSession', None)
                         properties.pop('priorGroupId', None)
+                        properties.pop('restoreEntries', None)
                         properties.pop('prior', None)
                 cleanup_tool = copy.deepcopy(CLEANUP_TOOL)
                 cleanup_tool['description'] = RECONNECT_GUIDANCE + cleanup_tool['description']
@@ -1381,7 +1525,7 @@ class Bridge:
                         message = dict(message,params=params)
                         if params.get('name') == 'tabs' and (args.get('action') in (
                                 'reclaim','reclaim_expired','reclaim_restored')
-                                or any(k in args for k in ('expected','priorSession','priorGroupId','prior','expectedTabId','expectedWindowId'))):
+                                or any(k in args for k in ('expected','priorSession','priorGroupId','prior','restoreEntries','expectedTabId','expectedWindowId'))):
                             raise ValueError('Task recovery is internal; use workspace_cleanup begin to reconcile recorded tabs')
                         requested_session = args.get("session")
                         if "session" in args and (not isinstance(requested_session, str) or not requested_session):
@@ -1637,7 +1781,8 @@ class Bridge:
         if args.get('action') == 'begin':
             self.reset_requires_begin = False
             record = self.task_state.read_record() if self.task_state else {}
-            value = {'taskBound':True, 'browserStarted':False, 'priorPages':record.get('pages',[]), 'resumeRequired':bool(record.get('pages')), 'priorUsedTabs':record.get('used_tabs',[]),
+            pages = [{k:v for k,v in p.items() if k != 'restoreProof'} for p in record.get('pages',[])]
+            value = {'taskBound':True, 'browserStarted':False, 'priorPages':pages, 'resumeRequired':bool(pages), 'priorUsedTabs':record.get('used_tabs',[]),
                      'stateRevision':record.get('state_revision', 0),
                      'recordedGroupTargets': self.task_state.recorded_group_targets(record) if self.task_state else {}}
             if parked := self.task_state.parked_groups(record) if self.task_state else {}:
@@ -1649,6 +1794,7 @@ class Bridge:
             if self.reset_requires_inventory:
                 value.update(freshInventoryRequired=True,nextStep='Call tabs action=list; select its current page IDs/session before issuing a fresh page request')
             return {'jsonrpc':'2.0','id':message['id'],'result':{'content':[{'type':'text','text':json.dumps(value)}], 'structuredContent':value}}
+        auto_restored = None
         if args.get('action') == 'resume':
             if self.task_state:
                 self.task_state.mark_execution(self.execution_id)
@@ -1659,6 +1805,7 @@ class Bridge:
             if prepared and 'autoRetiredGroupId' in prepared:
                 return {'jsonrpc':'2.0', 'id':message['id'], 'result':{
                     'structuredContent':prepared, 'content':[{'type':'text','text':json.dumps(prepared)}]}}
+            auto_restored = (prepared or {}).get('autoRestoredGroupId')
             args = dict(args, action='check')
         if args.get("action") not in ("check", "retain", "release", "use", "defer"):
             raise ValueError("Unsupported cleanup action")
@@ -1677,6 +1824,9 @@ class Bridge:
             value = await self.check_task_tabs(args)
         else:
             value = await self.review_task_tabs(args)
+        if auto_restored:
+            value.update(autoRestoredGroupId=auto_restored, priorActionReplayed=False,
+                         nextStep='List tabs and reuse the restored group. Check any unconfirmed service result before a new action.')
         if args.get('action') == 'check' and self.task_state:
             parked = self.task_state.parked_groups(self.task_state.record)
             if parked:
@@ -1859,6 +2009,7 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
     from neo_endpoint_identity import transport_browser_identity
     bridge = Bridge(plan["mcp_endpoint"], emit, startup_seconds=55, catalog=catalog,
                     work_item_authorities=plan.get('work_item_authorities'),
+                    restore_evidence_root=plan['ledger_root'],
                     archive_absent_bindings=plan.get('archive_absent_bindings'),
                     endpoint_guard=lambda endpoint: transport_browser_identity(plan, endpoint),
                     state_root=Path(plan['ledger_root']) / 'task-tabs' / args.client, task_id=args.task_id)

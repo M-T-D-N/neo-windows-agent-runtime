@@ -68,8 +68,10 @@ TOOL['inputSchema']['properties']['recovery']['description'] += (
     ' When the server advertises restored recovery, use this only after management has verified a normal browser restart'
     ' and the human has selected the exact restored group. All prior native targets must be absent; complete original'
     ' session/claim evidence and all current aliases are rechecked. A normal server-session receipt alone does not prove'
-    ' a normal browser restart. Without a selection, preserve the original binding and inspect read-only candidates.')
+    ' a normal browser restart. Try plain resume first; use this input only if automatic proof is unavailable.')
 TOOL['description'] += (' Retire is a separate, explicitly authorized operation for one absent recorded group. '
+                        'Plain resume can also rebind one uniquely proven restored group after a normal browser close. '
+                        'autoRestoredGroupId reports verified ownership; list tabs and read back any uncertain result. '
                         'Plain resume can automatically archive one proven read-only group whose original tabs are '
                         'gone. It returns autoRetiredGroupId. Use tabs list and its new receipt; never replay an old request. '
                         'Assess_retirement checks the exact old group without starting Neo or writing a binding. '
