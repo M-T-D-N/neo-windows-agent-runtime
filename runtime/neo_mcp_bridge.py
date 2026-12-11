@@ -831,11 +831,16 @@ class Bridge:
         if not pages:
             return {}
         address_check = '''
-        const physical=(await browser.cdp("Browser.getTabs",{includeHidden:true})).tabs;
-        if(!Array.isArray(physical) || tabs.some(tab => {
-            const matching=physical.filter(page => page.url === tab.url);
-            return matching.length !== 1 || matching[0].targetId !== tab.targetId;
-        })) return {};
+        const uniquePhysicalAddresses = async () => {
+            const physical=(await browser.cdp("Browser.getTabs",{includeHidden:true})).tabs;
+            if(!Array.isArray(physical) || physical.some(page =>
+                typeof page?.url !== "string" || typeof page?.targetId !== "string" || !page.targetId)) return false;
+            return tabs.every(tab => {
+                const matching=physical.filter(page => page.url === tab.url);
+                return matching.length === 1 && matching[0].targetId === tab.targetId;
+            });
+        };
+        if(!(await uniquePhysicalAddresses())) return {};
         ''' if unique_addresses else ''
         code = 'const tabs=' + json.dumps(pages) + ';' + address_check + '''
         const proofs={};
@@ -853,7 +858,10 @@ class Bridge:
                 if(observed?.top && observed.url===tab.url && typeof observed.key==="string")
                     proofs[tab.targetId]=observed.key;
             } catch (_) { /* A missing or suspended document has no proof. */ }
-        } return proofs;'''
+        }'''
+        if unique_addresses:
+            code += '\nif(!(await uniquePhysicalAddresses())) return {};'
+        code += '\nreturn proofs;'
         try:
             result = await self.internal_tool('run', {'code': code, 'timeout': 6_000},
                                               observation_session=self.tool_session)

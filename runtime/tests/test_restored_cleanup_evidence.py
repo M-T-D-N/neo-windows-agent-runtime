@@ -193,7 +193,14 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                             'content': [{'type': 'text', 'text': ('Verified restored navigation entries and closed task ownership'
                                 if variant != 'no_native_ack' else 'Unverified')} ]}})
                     elif 'Page.createIsolatedWorld' in args['code']:
-                        navigation_reads.append(args['code'])
+                        script = args['code']
+                        navigation_reads.append(script)
+                        if 'Browser.getTabs' in script:
+                            check = 'if(!(await uniquePhysicalAddresses())) return {};'
+                            self.assertEqual(script.count(check), 2)
+                            self.assertLess(script.index(check), script.index('"Runtime.evaluate"'))
+                            self.assertGreater(script.rindex(check), script.index('"Runtime.evaluate"'))
+                            self.assertLess(script.rindex(check), script.index('return proofs;'))
                         changed = variant == 'different_history' or (variant == 'changed_after_claim' and (claimed or session != 'new-session'))
                         key = 'c515ca96-197f-4e03-ac8c-637396322cfb' if changed else history_key
                         duplicate = (hidden_duplicate or
