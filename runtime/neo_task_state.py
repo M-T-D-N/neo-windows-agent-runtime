@@ -142,8 +142,44 @@ class TaskState:
                                      if p.get('targetId') not in mine]
         if retained is not None:
             updated['retained'] = list(retained)
+        attempt = updated.get('restore_attempt')
+        if recovery and attempt and attempt.get('priorGroupId') == recovery['prior_group_id']:
+            updated.pop('restore_attempt', None)
         self._write_record(updated)
         self.record = updated
+
+    def record_restore_attempt(self, restored, session, pages):
+        """Keep the confirmed native claim separate from the original task binding."""
+        if self.record.get('restore_attempt'):
+            raise ValueError('An earlier native restore attempt requires explicit reconciliation')
+        targets = {p['targetId'] for p in restored['expected']}
+        physical = {p['targetId']: p.get('tabId') for p in pages if p['targetId'] in targets}
+        if (set(physical) != targets or any(type(tab) is not int for tab in physical.values())
+                or not isinstance(session, str) or not session or session == restored['priorSession']):
+            raise ValueError('Native restoration attempt lacks exact session or physical tab IDs')
+        updated = dict(self.record, restore_attempt={
+            'priorGroupId': restored['priorGroupId'], 'restored': restored,
+            'session': session, 'tabIds': physical})
+        self._write_record(updated)
+        self.record = updated
+
+    def same_restore_attempt(self, restored, pages, session):
+        attempt = self.record.get('restore_attempt')
+        if (not attempt or attempt.get('priorGroupId') != restored['priorGroupId']
+                or (attempt.get('restored') or {}).get('groupId') != restored['groupId']):
+            return None
+        targets = {p['targetId']: p['url'] for p in restored['expected']}
+        aliases = [p for p in pages if p['targetId'] in targets or p.get('url') in targets.values()]
+        physical = attempt.get('tabIds') or {}
+        prior_session = attempt.get('session')
+        if (attempt.get('restored') != restored or set(physical) != set(targets)
+                or {p['targetId'] for p in aliases} != set(targets)
+                or not isinstance(prior_session, str) or not prior_session or prior_session == session
+                or any(p.get('tabId') != physical[p['targetId']] or p.get('url') != targets[p['targetId']]
+                       or p.get('groupId') != restored['groupId'] or p.get('ownership') != 'user'
+                       or p.get('ownerAgentId') is not None for p in aliases)):
+            raise ValueError('Prior native restore attempt or physical membership changed; preserve original binding')
+        return dict(groupId=restored['groupId'], priorSession=prior_session, expected=restored['expected'])
 
     def save_used(self, used):
         """Persist explicit business scope even if later ownership bookkeeping fails."""
@@ -213,7 +249,10 @@ class TaskState:
             if passive_pages is KEEP_PASSIVE_SCOPE:
                 passive_pages = self.passive_pages(disk or updated)
             if administrator_reset:
+                updated.pop('restore_attempt', None)
                 passive_pages = None
+            if retire_binding and (updated.get('restore_attempt') or {}).get('priorGroupId') == updated['retired_bindings'][-1]['groupId']:
+                updated.pop('restore_attempt', None)
             scope = None if passive_pages is None else dict(revision=revision+1, pages=passive_pages)
             if outputs_only:
                 # An output receipt cannot write a cached page binding back.

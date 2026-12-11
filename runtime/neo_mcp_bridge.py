@@ -901,6 +901,7 @@ class Bridge:
 
     async def automatic_restoration(self, missing, info):
         if (self.restore_evidence_root is None or not isinstance(self.endpoint_browser, tuple)
+                or self.task_state.record.get('restore_attempt')
                 or len(missing) != 1 or len(missing[0]['candidates']) != 1):
             return None
         prior_group = missing[0]['priorGroupId']
@@ -1034,6 +1035,14 @@ class Bridge:
                                'Verified restored navigation entries and closed task ownership'
                                for item in result.get('content', []) if isinstance(item, dict)):
                         raise UpstreamError('Native restored navigation proof unconfirmed; preserve prior binding')
+                    self.task_state.record_restore_attempt(restored, self.tool_session, info['pages'])
+                elif retry := self.task_state.same_restore_attempt(restored, info['pages'], self.tool_session):
+                    if 'reclaim_expired' not in actions:
+                        raise UpstreamError('The server cannot verify the closed native restore attempt')
+                    # This is a new explicit reconciliation of the same physical
+                    # tabs. The earlier web action and restore RPC are not replayed.
+                    await self.internal_tool('tabs', dict(action='reclaim_expired', **retry),
+                                             observation_session=self.tool_session)
                 else:
                     await self.internal_tool('tabs', arguments)
                 info = await self.inventory()

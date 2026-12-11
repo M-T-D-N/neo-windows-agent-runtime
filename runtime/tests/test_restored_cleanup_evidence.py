@@ -138,11 +138,12 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
         for variant in variants:
             with self.subTest(variant=variant), tempfile.TemporaryDirectory(
                     dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as storage:
-                props = {'action': {'enum': ['reclaim_restored']}}
+                props = {'action': {'enum': ['reclaim_restored', 'reclaim_expired']}}
                 if variant != 'legacy_native':
                     props['restoreEntries'] = {}
                 catalog = {'catalog': {'tools': [{'name': 'tabs', 'inputSchema': {'properties': props}}]}}
                 claimed = False
+                reconnecting = False
                 attempts = []
                 navigation_reads = []
                 old = dict(OLD)
@@ -170,9 +171,16 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                     rpc = json.loads(http.content)
                     call = rpc['params']
                     args = call['arguments']
-                    meta = {SESSION_META_KEY: 'new-session'}
+                    meta = {SESSION_META_KEY: 'retry-session' if reconnecting else 'new-session'}
                     if call['name'] == 'tabs':
                         attempts.append(args)
+                        if args['action'] == 'reclaim_expired':
+                            self.assertTrue(reconnecting)
+                            self.assertEqual(args, {'action': 'reclaim_expired', 'priorSession': 'new-session',
+                                'session': 'retry-session', 'agentName': 'codex-mcp-client',
+                                'groupId': NEW['groupId'], 'expected': [{'targetId': NEW['targetId'], 'url': NEW['url']}]})
+                            claimed = True
+                            return httpx.Response(200, json={'id': rpc['id'], 'result': {'_meta': meta}})
                         if variant == 'native_refuses':
                             return httpx.Response(200, json={'id': rpc['id'], 'result': {'_meta': meta,
                                 'isError': True, 'content': [{'type': 'text', 'text': 'Owner changed'}]}})
@@ -194,7 +202,7 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                         if claimed:
                             page['ownership'] = 'mine'
                         pages = [page]
-                        if variant == 'duplicate_address':
+                        if variant == 'duplicate_address' or (variant == 'duplicate_after_claim' and claimed and not reconnecting):
                             pages.append(dict(NEW, pageId=7, targetId='duplicate', tabId=207, groupId=None))
                         value = dict(pages=pages, groups=[NEW_GROUP], targets=[p['targetId'] for p in pages])
                     return httpx.Response(200, json={'id': rpc['id'], 'result': {'_meta': meta,
@@ -223,6 +231,31 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bool(navigation_reads), variant in ('verified', 'different_history', 'native_refuses', 'no_native_ack', 'changed_after_claim', 'duplicate_after_claim'))
                 finally:
                     await bridge.close()
+
+                if variant in ('changed_after_claim', 'duplicate_after_claim'):
+                    self.assertEqual(bridge.task_state.record['restore_attempt']['session'], 'new-session')
+                    reconnecting, claimed = True, False
+                    bridge = Bridge('http://127.0.0.1:9010/mcp', lambda _: None,
+                                    catalog=catalog, state_root=Path(storage) / 'tasks', task_id=TASK,
+                                    restore_evidence_root=storage,
+                                    client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+                    try:
+                        bridge.tool_session = 'retry-session'
+                        bridge.endpoint_browser = current
+                        selection = dict(prior_group_id=OLD['groupId'], group_id=NEW['groupId'],
+                                         pages=[{'targetId': NEW['targetId'], 'url': NEW['url']}],
+                                         reason='User explicitly confirmed the prior recovery tab')
+                        with self.assertRaises(UpstreamError):
+                            await bridge.prepare_task(auto_guard=object())
+                        self.assertEqual([a['action'] for a in attempts], ['reclaim_restored'])
+                        await bridge.prepare_task(recovery=selection, allow_expired=True, auto_guard=object())
+                        self.assertEqual([a['action'] for a in attempts], ['reclaim_restored', 'reclaim_expired'])
+                        self.assertNotIn('restore_attempt', bridge.task_state.record)
+                        self.assertEqual(bridge.task_state.record['pages'][0]['targetId'], NEW['targetId'])
+                    finally:
+                        await bridge.close()
+                else:
+                    self.assertNotIn('restore_attempt', bridge.task_state.record)
 
 
 class BrowserCloseReceiptTests(unittest.TestCase):

@@ -170,7 +170,11 @@ after checking for pending or unsaved work. After a verified normal stop and the
 The launcher binds the saved session fingerprint to that exact next process.
 The server checks the full physical inventory and browser navigation entries
 before committing ownership. Legacy, ambiguous, and unverified histories remain
-on the explicit recovery path. Verify uncertain submissions at the service.
+on the explicit recovery path. If an automatic native claim was confirmed but
+the subsequent inventory changed, the bridge keeps the original binding and
+records that exact claim separately. The same task can explicitly recover the
+same physical tabs once the intermediate session has closed and native ownership
+is verified again. Verify uncertain submissions at the service.
 
 To stop the dedicated browser when it is safe to interrupt, run
 `.venv\Scripts\python.exe -B -X utf8 runtime\stop-neo.py --confirmed-safe`
