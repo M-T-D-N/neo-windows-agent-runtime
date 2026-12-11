@@ -953,6 +953,7 @@ class Bridge:
         actions = tabs_schema.get('properties',{}).get('action',{}).get('enum',[])
         missing = []
         restore_entries = None
+        retry_entries = None
         if 'reclaim_restored' in actions:
             missing = self.task_state.restored_candidates(info['pages'], info['groups'], native_targets=info.get('targets'))
             if (recovery is None and auto_guard is not None and claim
@@ -1001,8 +1002,20 @@ class Bridge:
                     for p in {p['targetId']:p for p in info['pages'] if p.get('groupId') == g}.values()])
                     for g in unselected]
                 raise UpstreamError('Explicit human designation required; read-only restored candidates: ' + json.dumps(metadata))
-            if recovery is not None and recovery['group_id'] in candidates:
+            attempt = self.task_state.record.get('restore_attempt') or {}
+            retrying = (recovery is not None and attempt.get('priorGroupId') == recovery['prior_group_id']
+                        and (attempt.get('restored') or {}).get('groupId') == recovery['group_id'])
+            if recovery is not None and (recovery['group_id'] in candidates or retrying):
                 restored = self.task_state.restored_recovery(recovery, info['pages'], info['groups'])
+        retry = self.task_state.same_restore_attempt(restored, info['pages'], self.tool_session) if restored else None
+        if retry:
+            targets = {p['targetId'] for p in retry['expected']}
+            current = {p['targetId']: p for p in info['pages'] if p['targetId'] in targets}
+            evidence = [{key: page[key] for key in ('targetId', 'url', 'pageId')}
+                        for page in current.values()]
+            retry_entries = await self.read_restoration_keys(evidence, unique_addresses=True)
+            if set(retry_entries) != targets:
+                raise UpstreamError('Restored URL uniqueness or navigation is unverified; preserve prior binding')
         native_recoveries = []
         if candidates and self.task_state.passive_pages(self.task_state.record) is not None:
             self.task_state._write_record(passive_pages=None)
@@ -1036,13 +1049,17 @@ class Bridge:
                                for item in result.get('content', []) if isinstance(item, dict)):
                         raise UpstreamError('Native restored navigation proof unconfirmed; preserve prior binding')
                     self.task_state.record_restore_attempt(restored, self.tool_session, info['pages'])
-                elif retry := self.task_state.same_restore_attempt(restored, info['pages'], self.tool_session):
+                elif retry:
                     if 'reclaim_expired' not in actions:
                         raise UpstreamError('The server cannot verify the closed native restore attempt')
                     # This is a new explicit reconciliation of the same physical
                     # tabs. The earlier web action and restore RPC are not replayed.
                     await self.internal_tool('tabs', dict(action='reclaim_expired', **retry),
                                              observation_session=self.tool_session)
+                    # Advance only this confirmed attempt. A further post-claim
+                    # conflict leaves the old task binding plus the latest claim.
+                    self.task_state.record_restore_attempt(restored, self.tool_session, info['pages'],
+                                                           prior_attempt_session=retry['priorSession'])
                 else:
                     await self.internal_tool('tabs', arguments)
                 info = await self.inventory()
@@ -1107,12 +1124,13 @@ class Bridge:
                 native_targets=info.get('targets'))
             if remaining or conflicts:
                 raise UpstreamError('Selected group recovery remains unverified; preserve prior bindings')
-        await self.attach_restoration_proofs(info, unique_addresses=bool(restore_entries))
-        if restore_entries:
+        verified_entries = restore_entries or retry_entries
+        await self.attach_restoration_proofs(info, unique_addresses=bool(verified_entries))
+        if verified_entries:
             verified = {p['targetId']: (p.get('restoreProof') or {}).get('historyKey')
-                        for p in info['pages'] if p['targetId'] in restore_entries}
+                        for p in info['pages'] if p['targetId'] in verified_entries}
             if verified != {target: sha256(key.encode('ascii')).hexdigest()
-                            for target, key in restore_entries.items()}:
+                            for target, key in verified_entries.items()}:
                 raise UpstreamError('Restored navigation or URL uniqueness changed after native ownership validation; preserve prior binding')
         self.task_state.save(self.tool_session, info['pages'], info['groups'], native_targets=info.get('targets'), recovery=recovery, native_recoveries=native_recoveries)
         self.task_prepared = True

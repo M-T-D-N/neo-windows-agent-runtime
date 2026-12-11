@@ -134,7 +134,7 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
         variants = ('verified', 'different_history', 'duplicate_address', 'other_owner',
                     'no_close_receipt', 'original_missing_at_close', 'original_moved_at_close',
                     'no_recorded_key', 'native_refuses', 'legacy_native', 'no_native_ack',
-                    'changed_saved_session', 'intervening_launch', 'changed_after_claim', 'duplicate_after_claim')
+                    'changed_saved_session', 'intervening_launch', 'changed_after_claim', 'duplicate_after_claim', 'duplicate_after_retry')
         for variant in variants:
             with self.subTest(variant=variant), tempfile.TemporaryDirectory(
                     dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as storage:
@@ -143,7 +143,10 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                     props['restoreEntries'] = {}
                 catalog = {'catalog': {'tools': [{'name': 'tabs', 'inputSchema': {'properties': props}}]}}
                 claimed = False
-                reconnecting = False
+                session = 'new-session'
+                retry_from = 'new-session'
+                hidden_duplicate = False
+                duplicate_after_current_retry = False
                 attempts = []
                 navigation_reads = []
                 old = dict(OLD)
@@ -171,13 +174,13 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                     rpc = json.loads(http.content)
                     call = rpc['params']
                     args = call['arguments']
-                    meta = {SESSION_META_KEY: 'retry-session' if reconnecting else 'new-session'}
+                    meta = {SESSION_META_KEY: session}
                     if call['name'] == 'tabs':
                         attempts.append(args)
                         if args['action'] == 'reclaim_expired':
-                            self.assertTrue(reconnecting)
-                            self.assertEqual(args, {'action': 'reclaim_expired', 'priorSession': 'new-session',
-                                'session': 'retry-session', 'agentName': 'codex-mcp-client',
+                            self.assertNotEqual(session, 'new-session')
+                            self.assertEqual(args, {'action': 'reclaim_expired', 'priorSession': retry_from,
+                                'session': session, 'agentName': 'codex-mcp-client',
                                 'groupId': NEW['groupId'], 'expected': [{'targetId': NEW['targetId'], 'url': NEW['url']}]})
                             claimed = True
                             return httpx.Response(200, json={'id': rpc['id'], 'result': {'_meta': meta}})
@@ -191,10 +194,12 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                                 if variant != 'no_native_ack' else 'Unverified')} ]}})
                     elif 'Page.createIsolatedWorld' in args['code']:
                         navigation_reads.append(args['code'])
-                        changed = variant == 'different_history' or (variant == 'changed_after_claim' and claimed)
+                        changed = variant == 'different_history' or (variant == 'changed_after_claim' and (claimed or session != 'new-session'))
                         key = 'c515ca96-197f-4e03-ac8c-637396322cfb' if changed else history_key
-                        value = ({} if variant == 'duplicate_after_claim' and claimed and 'Browser.getTabs' in args['code']
-                                 else {NEW['targetId']: key})
+                        duplicate = (hidden_duplicate or
+                                     (claimed and session == 'new-session' and variant in ('duplicate_after_claim', 'duplicate_after_retry'))
+                                     or (claimed and duplicate_after_current_retry))
+                        value = {} if duplicate and 'Browser.getTabs' in args['code'] else {NEW['targetId']: key}
                     else:
                         page = dict(NEW)
                         if variant == 'other_owner':
@@ -202,7 +207,7 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                         if claimed:
                             page['ownership'] = 'mine'
                         pages = [page]
-                        if variant == 'duplicate_address' or (variant == 'duplicate_after_claim' and claimed and not reconnecting):
+                        if variant == 'duplicate_address' or (variant in ('duplicate_after_claim', 'duplicate_after_retry') and claimed and session == 'new-session'):
                             pages.append(dict(NEW, pageId=7, targetId='duplicate', tabId=207, groupId=None))
                         value = dict(pages=pages, groups=[NEW_GROUP], targets=[p['targetId'] for p in pages])
                     return httpx.Response(200, json={'id': rpc['id'], 'result': {'_meta': meta,
@@ -226,34 +231,66 @@ class AutomaticRestorationTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         with self.assertRaises(UpstreamError):
                             await bridge.prepare_task(allow_expired=True, auto_guard=object())
-                        self.assertEqual(len(attempts), int(variant in ('native_refuses', 'no_native_ack', 'changed_after_claim', 'duplicate_after_claim')))
+                        self.assertEqual(len(attempts), int(variant in ('native_refuses', 'no_native_ack', 'changed_after_claim', 'duplicate_after_claim', 'duplicate_after_retry')))
                         self.assertEqual(bridge.task_state.record['pages'][0]['targetId'], OLD['targetId'])
-                    self.assertEqual(bool(navigation_reads), variant in ('verified', 'different_history', 'native_refuses', 'no_native_ack', 'changed_after_claim', 'duplicate_after_claim'))
+                    self.assertEqual(bool(navigation_reads), variant in ('verified', 'different_history', 'native_refuses', 'no_native_ack', 'changed_after_claim', 'duplicate_after_claim', 'duplicate_after_retry'))
                 finally:
                     await bridge.close()
 
-                if variant in ('changed_after_claim', 'duplicate_after_claim'):
+                if variant in ('changed_after_claim', 'duplicate_after_claim', 'duplicate_after_retry'):
                     self.assertEqual(bridge.task_state.record['restore_attempt']['session'], 'new-session')
-                    reconnecting, claimed = True, False
-                    bridge = Bridge('http://127.0.0.1:9010/mcp', lambda _: None,
-                                    catalog=catalog, state_root=Path(storage) / 'tasks', task_id=TASK,
-                                    restore_evidence_root=storage,
-                                    client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-                    try:
-                        bridge.tool_session = 'retry-session'
-                        bridge.endpoint_browser = current
-                        selection = dict(prior_group_id=OLD['groupId'], group_id=NEW['groupId'],
-                                         pages=[{'targetId': NEW['targetId'], 'url': NEW['url']}],
-                                         reason='User explicitly confirmed the prior recovery tab')
-                        with self.assertRaises(UpstreamError):
-                            await bridge.prepare_task(auto_guard=object())
-                        self.assertEqual([a['action'] for a in attempts], ['reclaim_restored'])
-                        await bridge.prepare_task(recovery=selection, allow_expired=True, auto_guard=object())
-                        self.assertEqual([a['action'] for a in attempts], ['reclaim_restored', 'reclaim_expired'])
-                        self.assertNotIn('restore_attempt', bridge.task_state.record)
-                        self.assertEqual(bridge.task_state.record['pages'][0]['targetId'], NEW['targetId'])
-                    finally:
-                        await bridge.close()
+                    selection = dict(prior_group_id=OLD['groupId'], group_id=NEW['groupId'],
+                                     pages=[{'targetId': NEW['targetId'], 'url': NEW['url']}],
+                                     reason='User explicitly confirmed the prior recovery tab')
+                    if variant == 'duplicate_after_retry':
+                        # The same session still owns the tab but cannot clear a receipt
+                        # through explicit selection while a competing address is visible.
+                        same = Bridge('http://127.0.0.1:9010/mcp', lambda _: None,
+                                      catalog=catalog, state_root=Path(storage) / 'tasks', task_id=TASK,
+                                      restore_evidence_root=storage,
+                                      client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+                        try:
+                            same.tool_session = session
+                            same.endpoint_browser = current
+                            with self.assertRaises((ValueError, UpstreamError)):
+                                await same.prepare_task(recovery=selection, allow_expired=True, auto_guard=object())
+                            self.assertEqual(len(attempts), 1)
+                        finally:
+                            await same.close()
+                    for number in range(2 if variant == 'duplicate_after_retry' else 1):
+                        session = ('retry-session', 'third-session')[number]
+                        claimed = False
+                        bridge = Bridge('http://127.0.0.1:9010/mcp', lambda _: None,
+                                        catalog=catalog, state_root=Path(storage) / 'tasks', task_id=TASK,
+                                        restore_evidence_root=storage,
+                                        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+                        try:
+                            bridge.tool_session = session
+                            bridge.endpoint_browser = current
+                            with self.assertRaises(UpstreamError):
+                                await bridge.prepare_task(auto_guard=object())
+                            self.assertEqual(len(attempts), number+1)
+                            if variant == 'duplicate_after_retry' and number == 0:
+                                hidden_duplicate = True
+                                with self.assertRaises(UpstreamError):
+                                    await bridge.prepare_task(recovery=selection, allow_expired=True, auto_guard=object())
+                                self.assertEqual(len(attempts), 1)
+                                hidden_duplicate = False
+                                duplicate_after_current_retry = True
+                                with self.assertRaises(UpstreamError):
+                                    await bridge.prepare_task(recovery=selection, allow_expired=True, auto_guard=object())
+                                self.assertEqual(bridge.task_state.record['pages'][0]['targetId'], OLD['targetId'])
+                                self.assertEqual(bridge.task_state.record['restore_attempt']['session'], session)
+                                retry_from = session
+                                duplicate_after_current_retry = False
+                            else:
+                                await bridge.prepare_task(recovery=selection, allow_expired=True, auto_guard=object())
+                                self.assertEqual([a['action'] for a in attempts],
+                                                 ['reclaim_restored']+['reclaim_expired']*(number+1))
+                                self.assertNotIn('restore_attempt', bridge.task_state.record)
+                                self.assertEqual(bridge.task_state.record['pages'][0]['targetId'], NEW['targetId'])
+                        finally:
+                            await bridge.close()
                 else:
                     self.assertNotIn('restore_attempt', bridge.task_state.record)
 

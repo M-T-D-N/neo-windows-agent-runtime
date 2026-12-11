@@ -174,7 +174,9 @@ on the explicit recovery path. If an automatic native claim was confirmed but
 the subsequent inventory changed, the bridge keeps the original binding and
 records that exact claim separately. The same task can explicitly recover the
 same physical tabs once the intermediate session has closed and native ownership
-is verified again. Verify uncertain submissions at the service.
+is verified again. Checks before and after recovery cover the current navigation
+entry and duplicate addresses across physical tabs. A second conflict retains
+the most recent confirmed claim. Verify uncertain submissions at the service.
 
 To stop the dedicated browser when it is safe to interrupt, run
 `.venv\Scripts\python.exe -B -X utf8 runtime\stop-neo.py --confirmed-safe`

@@ -148,9 +148,11 @@ class TaskState:
         self._write_record(updated)
         self.record = updated
 
-    def record_restore_attempt(self, restored, session, pages):
+    def record_restore_attempt(self, restored, session, pages, *, prior_attempt_session=None):
         """Keep the confirmed native claim separate from the original task binding."""
-        if self.record.get('restore_attempt'):
+        attempt = self.record.get('restore_attempt')
+        if attempt and (prior_attempt_session is None or attempt.get('session') != prior_attempt_session
+                        or attempt.get('restored') != restored):
             raise ValueError('An earlier native restore attempt requires explicit reconciliation')
         targets = {p['targetId'] for p in restored['expected']}
         physical = {p['targetId']: p.get('tabId') for p in pages if p['targetId'] in targets}
@@ -172,12 +174,13 @@ class TaskState:
         aliases = [p for p in pages if p['targetId'] in targets or p.get('url') in targets.values()]
         physical = attempt.get('tabIds') or {}
         prior_session = attempt.get('session')
+        ownership = 'mine' if prior_session == session else 'user'
         if (attempt.get('restored') != restored or set(physical) != set(targets)
                 or {p['targetId'] for p in aliases} != set(targets)
-                or not isinstance(prior_session, str) or not prior_session or prior_session == session
+                or not isinstance(prior_session, str) or not prior_session
                 or any(p.get('tabId') != physical[p['targetId']] or p.get('url') != targets[p['targetId']]
-                       or p.get('groupId') != restored['groupId'] or p.get('ownership') != 'user'
-                       or p.get('ownerAgentId') is not None for p in aliases)):
+                       or p.get('groupId') != restored['groupId'] or p.get('ownership') != ownership
+                       or other_owner(p) for p in aliases)):
             raise ValueError('Prior native restore attempt or physical membership changed; preserve original binding')
         return dict(groupId=restored['groupId'], priorSession=prior_session, expected=restored['expected'])
 
