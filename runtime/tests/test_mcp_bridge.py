@@ -1396,6 +1396,71 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bridge.tool_session, 'prior-browser')
                     self.assertEqual(len(requests), 1)
 
+    async def test_stop_last_proof_timeout_preserves_retention_and_finish_until_next_stop(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        task = '10000000-0000-4000-8000-000000000011'
+        with tempfile.TemporaryDirectory(dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as root:
+            pages = [dict(pageId=4, tabId=101, targetId='draft', groupId='group',
+                          ownership='mine', url='https://example.org/draft')]
+            groups = [dict(groupId='group', title='draft')]
+            key = ('original','draft',pages[0]['url'])
+            calls, output = [], []
+            async def observe(request):
+                rpc = json.loads(request.content)
+                name = rpc['params']['name']
+                code = rpc['params']['arguments']['code']
+                if 'workspace-neo-restore-observation' in code:
+                    calls.append((name, 'proof'))
+                    if calls.count(('run','proof')) == 1:
+                        await asyncio.Event().wait()
+                    value = {'draft':'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'}
+                elif 'Browser.getTabGroups' in code:
+                    calls.append((name, 'inventory'))
+                    value = dict(pages=pages, groups=groups, targets=['draft'])
+                else:
+                    calls.append((name, 'list'))
+                    value = pages
+                return response(request, {'_meta':{SESSION_META_KEY:'original'},
+                    'structuredContent':{'ok':True,'value':value}}, session='original')
+            bridge = Bridge('http://127.0.0.1:9010/mcp', output.append,
+                client=httpx.AsyncClient(transport=httpx.MockTransport(observe)),
+                state_root=root, task_id=task, restore_evidence_root=root)
+            self.addAsyncCleanup(bridge.close)
+            bridge.initialize, bridge.tool_session = INIT, 'original'
+            bridge.endpoint_browser = (42,1000)
+            bridge.execution_id = 'new-stop'
+            bridge.task_state.record.update(execution_incomplete=True,finish_checked_execution='old')
+            bridge.cleanup.retained[key] = 'Preserve pending draft'
+            bridge.task_state.save('original',pages,groups,retained=bridge.cleanup.retained.items())
+            path = Path(root)/(task+'.json')
+            saved = path.read_bytes()
+            before = deepcopy(bridge.task_state.record)
+            retained = deepcopy(bridge.cleanup.retained)
+            def check(n):
+                return bridge.handle({'jsonrpc':'2.0','id':n,'method':'tools/call','params':{
+                    'name':'workspace_cleanup','arguments':{'action':'check','task_id':task,
+                                                           'stop_hook_active':False}}})
+            with patch.object(neo_mcp_bridge,'STOP_CHECK_SECONDS',.25):
+                await asyncio.wait_for(check(1),2)
+            self.assertEqual(calls, [('run','inventory'),('run','list'),('run','inventory'),('run','proof')])
+            self.assertEqual(len(output),1)
+            self.assertFalse(output[0]['result']['structuredContent']['cleanupVerified'])
+            self.assertFalse(bridge.cleanup.review_required)
+            self.assertEqual(bridge.cleanup.retained,retained)
+            self.assertEqual(bridge.task_state.record,before)
+            self.assertEqual(path.read_bytes(),saved)
+            await asyncio.wait_for(check(2),2)
+            self.assertEqual(len(output),2)
+            self.assertEqual(calls,calls[:4]*2)
+            result=output[1]['result']['structuredContent']
+            self.assertNotIn('decision',result)
+            self.assertNotIn('reviewPageIds',result)
+            self.assertEqual(result['retained'][0]['pageId'],4)
+            self.assertEqual(bridge.cleanup.review_required,{key})
+            self.assertEqual(bridge.task_state.record['finish_checked_execution'],'new-stop')
+            self.assertFalse(bridge.task_state.record['execution_incomplete'])
+
     async def test_only_inventory_reads_get_the_shorter_http_budget(self):
         calls = []
         def observe(request):

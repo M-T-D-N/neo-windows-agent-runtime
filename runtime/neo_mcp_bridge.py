@@ -1158,13 +1158,17 @@ class Bridge:
             if candidates or conflicts:
                 self.task_prepared = False
                 raise UpstreamError('Task ownership changed after the action; preserve prior bindings and reconcile before continuing')
-            if self.execution_id:
-                self.task_state.record['execution_id'] = self.execution_id
-            self.task_state.record['review_required'] = list(self.cleanup.review_required)
-            self.task_state.record['used_tabs'] = list(self.cleanup.used.values())
             await self.attach_restoration_proofs(info)
-            self.task_state.save(self.tool_session, info['pages'], info['groups'], self.cleanup.retained.items(), native_targets=info.get('targets'))
+            self.save_observed_task(info)
             return info
+
+    def save_observed_task(self, info):
+        # No RPC or suspension between consuming a retention grant and saving it.
+        if self.execution_id:
+            self.task_state.record['execution_id'] = self.execution_id
+        self.task_state.record['review_required'] = list(self.cleanup.review_required)
+        self.task_state.record['used_tabs'] = list(self.cleanup.used.values())
+        self.task_state.save(self.tool_session, info['pages'], info['groups'], self.cleanup.retained.items(), native_targets=info.get('targets'))
 
     def confirm_passive_scope(self, name, args, prior, before, after):
         if prior is None or not before or not after:
@@ -2005,6 +2009,12 @@ class Bridge:
             candidates, conflicts = self.task_state.reconciliation(final_info['pages'], final_info['groups'], native_targets=final_info.get('targets'))
             pending_reconciliation = conflicts + [dict(groupId=gid,
                 reason='Recorded task group requires explicit resume') for gid in candidates]
+            if not pending_reconciliation:
+                # The navigation-key read can stall after both inventories succeeded.
+                # Finish it before review mutates any one-Stop grant or finish flag.
+                await self.attach_restoration_proofs(final_info)
+                if scope_session != self.tool_session:
+                    raise ObservationSessionChanged('Session changed while verifying cleanup proofs')
         pages = final_info['pages'] if final_info is not None else physical['pages'] if physical else structured.get('value')
         value = self.cleanup.review(self.tool_session, pages, args,
             physical_tabs=physical.get('tabs') if physical else None, targets=physical.get('targets') if physical else None)
@@ -2039,8 +2049,8 @@ class Bridge:
             self.task_state.record['review_required'] = list(self.cleanup.review_required)
             self.task_state.record['retained'] = list(self.cleanup.retained.items())
             self.task_state.save_used(self.cleanup.used.values())
-        else:
-            await self.remember_task(info=final_info)
+        elif self.task_state and self.task_state.task_id:
+            self.save_observed_task(final_info)
         if (args.get("action") == "check" and not has_pending_cleanup(value)
                 and not value["retained"] and not self.cleanup.used):
             self.cleanup_empty_session = self.tool_session
