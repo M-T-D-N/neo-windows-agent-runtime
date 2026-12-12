@@ -25,6 +25,9 @@ from urllib.parse import urlsplit
 import httpx
 
 TOOL_PROTOCOL = "2026-07-28"
+# Codex gives the entire Stop call 25 seconds, including both lock queues.
+STOP_CHECK_SECONDS = 15
+INVENTORY_READ_SECONDS = 20
 SESSION_META_KEY = "com.browseros.neo/session"
 INVENTORY_META_KEY = "com.workspace.neo/inventory_receipt"
 WINDOW_BLOCK_META_KEY = "com.workspace.neo/window_restore_blocked"
@@ -447,7 +450,7 @@ class Bridge:
         call = {'jsonrpc':'2.0', 'id':f'neo-task-{self.sequence}', 'method':'tools/call',
                 'params':{'name':name, 'arguments':arguments}}
         request, headers = self.tool_request(call)
-        reply = await self.post(request, headers=headers, timeout=20)
+        reply = await self.post(request, headers=headers, timeout=INVENTORY_READ_SECONDS)
         if not reply or 'error' in reply or 'result' not in reply:
             raise UpstreamError('Task reconciliation RPC failed; preserve existing bindings')
         result = (reply or {}).get('result') or {}
@@ -1396,8 +1399,31 @@ class Bridge:
         # Capture at submission, before the coroutine can wait behind another
         # request. A later catalog cannot authorize an already queued old action.
         record = (self.task_state.record or {}) if self.task_state else {}
-        return self._handle(message, self.reset_requires_inventory, record.get('browser_reset_id'),
-                            self.endpoint_epoch, record.get('retirement_id'))
+        args = (message, self.reset_requires_inventory, record.get('browser_reset_id'),
+                self.endpoint_epoch, record.get('retirement_id'))
+        params = message.get('params')
+        if (message.get('method') == 'tools/call' and isinstance(params, dict)
+                and params.get('name') == CLEANUP_TOOL_NAME and 'id' in message):
+            fields = params.get('arguments')
+            if (isinstance(fields, dict) and fields.get('action') == 'check'
+                    and type(fields.get('stop_hook_active')) is bool):
+                return self._stop_check(*args)
+        return self._handle(*args)
+
+    def _unverified_stop(self, message, diagnostic):
+        # A stalled observation cannot prove a pending tab or successful cleanup.
+        # Preserve the durable record. Never ask the host for another identical turn.
+        self.emit({"jsonrpc": "2.0", "id": message["id"], "result": {
+            "content": [{"type": "text", "text": json.dumps({"suppressOutput": True})}],
+            "structuredContent": {"cleanupStatus": "unverified", "cleanupVerified": False,
+                                  "diagnostic": diagnostic}}})
+
+    async def _stop_check(self, message, *arrival):
+        try:
+            async with asyncio.timeout(STOP_CHECK_SECONDS):
+                await self._handle(message, *arrival)
+        except TimeoutError:
+            self._unverified_stop(message, 'Stop inspection deadline exceeded; preserve task tabs')
 
     async def _handle(self, message: dict, inventory_pending, arrival_reset_id,
                       arrival_endpoint_epoch, arrival_retirement_id):
@@ -1638,7 +1664,8 @@ class Bridge:
                                 baseline_error = error
                         dispatched_ns = time.time_ns()
                         try:
-                            result = await self.post(request, headers=headers)
+                            result = await self.post(request, headers=headers,
+                                timeout=INVENTORY_READ_SECONDS if inventory_only else None)
                         except (BrowserRecordStale, BrowserGenerationChanged) as error:
                             # post detected the change before opening its HTTP
                             # stream. Retire the stale handles on this request.
@@ -1704,6 +1731,10 @@ class Bridge:
             if method == "tools/call" and (message.get("params") or {}).get("name") == CLEANUP_TOOL_NAME:
                 args = (message.get("params") or {}).get("arguments") or {}
                 active = args.get("stop_hook_active") is True
+                if (args.get('action') == 'check' and type(args.get('stop_hook_active')) is bool
+                        and isinstance(error, (httpx.TimeoutException, TimeoutError))):
+                    self._unverified_stop(message, f'{type(error).__name__}: Stop inspection timed out; preserve task tabs')
+                    return
                 if args.get("action") == "check" and isinstance(error, (httpx.ConnectError, ObservationSessionChanged)):
                     # An unreachable endpoint or unpinned observation proves no cleanup outcome. Preserve
                     # task bindings and retention, but do not turn browser OFF into
@@ -1866,8 +1897,15 @@ class Bridge:
             parked = self.task_state.parked_groups(self.task_state.record)
             if parked:
                 value['parkedRecoveryGroupIds'] = sorted(parked)
+        text_value = value
+        if args.get('action') == 'check' and isinstance(args.get('stop_hook_active'), bool):
+            # Codex parses the text as a strict Stop output. Keep tab and
+            # recovery diagnostics available to MCP callers in structuredContent.
+            text_value = {key: value[key] for key in ('decision', 'reason', 'systemMessage') if key in value}
+            if not text_value:
+                text_value = {'suppressOutput': True}
         return {"jsonrpc": "2.0", "id": message["id"], "result": {
-            "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "structuredContent": value}}
+            "content": [{"type": "text", "text": json.dumps(text_value, ensure_ascii=False)}], "structuredContent": value}}
 
     async def reconnect_cleanup_session(self):
         # The previous handle remains a marker of unfinished cleanup if a
@@ -1932,7 +1970,7 @@ class Bridge:
         call = {"jsonrpc": "2.0", "id": f"neo-cleanup-{self.sequence}", "method": "tools/call", "params": {
             "name": "run", "arguments": {"session": self.tool_session, "code": "const pages=await browser.pages.list(); const targets=(await browser.cdp(\"Target.getTargets\",{})).targetInfos.map(t=>t.targetId); return pages.filter(p=>!p.targetId || targets.includes(p.targetId));"}}}
         request, headers = self.tool_request(call)
-        reply = await self.post(request, headers=headers, timeout=20)
+        reply = await self.post(request, headers=headers, timeout=INVENTORY_READ_SECONDS)
         result = (reply or {}).get("result") or {}
         returned = (result.get("_meta") or {}).get(SESSION_META_KEY)
         if observation_session is not None and (self.reset_pending or returned != observation_session):

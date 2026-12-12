@@ -5,6 +5,16 @@ BrowserOS neo. The qualified combination is **BrowserOS neo 0.52.1.1**
 (Chromium 155.0.8318.26) and the protected **Claw Server 0.0.65**.
 Current-PC isolated qualification covers this version pair. Other-PC testing is deferred.
 
+## Concurrent page checks and tab listings
+
+Version 0.1.19 removes a lock cycle between page evaluation and tab listing
+when helpers are installed. Only the SDK runner loads helpers. Inventory reads
+use a 20-second HTTP timeout. An automatic Stop inspection has a 15-second
+budget including time spent waiting for locks. If it times out, the bridge
+preserves the task record and reports cleanup as unverified in structured
+output. Recheck the current tabs before resuming. Never retry a submission
+whose outcome is unknown without first checking its status at the service.
+
 ## Independent work in a shared browser
 
 An application can authorize Codex and AGY to work on a second document while an

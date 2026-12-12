@@ -1029,12 +1029,17 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             return output[-1]["result"]["structuredContent"]
         await cleanup("retain",pageIds=[7],reason="Approved next inspection is pending")
         self.assertNotIn("decision",await cleanup(stop_hook_active=False))
+        self.assertEqual(json.loads(output[-1]['result']['content'][0]['text']), {'suppressOutput': True})
         stale=await cleanup(stop_hook_active=False)
         self.assertEqual(stale["reviewPageIds"],[7])
         self.assertEqual(stale["decision"],"block")
+        self.assertEqual(json.loads(output[-1]['result']['content'][0]['text']),
+                         {'decision': 'block', 'reason': stale['reason']})
         warning=await cleanup(stop_hook_active=True)
         self.assertNotIn("decision",warning)
         self.assertIn("systemMessage",warning)
+        self.assertEqual(json.loads(output[-1]['result']['content'][0]['text']),
+                         {'systemMessage': warning['systemMessage']})
         await cleanup("release",pageIds=[7])
         pages.clear()
         self.assertEqual((await cleanup(stop_hook_active=True))["pendingPageIds"],[])
@@ -1336,6 +1341,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(result['pendingPageIds'], [])
                     self.assertNotIn('systemMessage', result)
+                    self.assertEqual(json.loads(replies[-1]['result']['content'][0]['text']), {'suppressOutput': True})
                     await bridge.handle(dict(CALL, id=10))
                     self.assertTrue(replies[-1]['result']['structuredContent']['freshInventoryProvided'])
                     self.assertFalse(replies[-1]['result']['structuredContent']['requestedActionExecuted'])
@@ -1389,6 +1395,84 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(bridge.cleanup_closed_session)
                     self.assertEqual(bridge.tool_session, 'prior-browser')
                     self.assertEqual(len(requests), 1)
+
+    async def test_only_inventory_reads_get_the_shorter_http_budget(self):
+        calls = []
+        def observe(request):
+            rpc = json.loads(request.content)
+            if rpc['method'] == 'tools/call':
+                calls.append((rpc['params']['name'], request.extensions['timeout']['read']))
+            return response(request, {'content':[{'type':'text','text':'ok'}]})
+        bridge, output = await self.make_bridge(observe)
+        bridge.client.timeout = httpx.Timeout(185)
+        bridge.initialize, bridge.tool_session = INIT, 'first'
+        for name in ('tabs', 'windows', 'tab_groups'):
+            await bridge.handle({'jsonrpc':'2.0','id':len(output)+1,'method':'tools/call',
+                'params':{'name':name,'arguments':{'action':'list'}}})
+        await bridge.handle(CALL)
+        self.assertEqual(calls, [('tabs',20), ('windows',20), ('tab_groups',20), ('run',185)])
+
+    async def test_stop_read_timeout_preserves_claims_and_never_requests_another_turn(self):
+        task = '10000000-0000-4000-8000-000000000010'
+        for active in (False, True):
+            with self.subTest(active=active), tempfile.TemporaryDirectory(
+                    dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as root:
+                calls = []
+                def stalled(request):
+                    calls.append(json.loads(request.content)['params']['name'])
+                    raise httpx.ReadTimeout('', request=request)
+                output = []
+                bridge = Bridge('http://127.0.0.1:9010/mcp', output.append,
+                    client=httpx.AsyncClient(transport=httpx.MockTransport(stalled)),
+                    state_root=root, task_id=task)
+                self.addAsyncCleanup(bridge.close)
+                bridge.initialize, bridge.tool_session = INIT, 'original'
+                pages = [dict(pageId=4, tabId=101, targetId='draft', groupId='group',
+                              ownership='mine', url='https://example.org/draft')]
+                bridge.task_state.record.update(execution_incomplete=True)
+                bridge.task_state.save('original', pages, [dict(id='group', title='draft')])
+                path = Path(root) / (task + '.json')
+                before = path.read_bytes()
+                await bridge.handle({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{
+                    'name':'workspace_cleanup','arguments':{'action':'check','task_id':task,
+                                                             'stop_hook_active':active}}})
+                result = output[-1]['result']
+                self.assertEqual(json.loads(result['content'][0]['text']), {'suppressOutput': True})
+                info = result['structuredContent']
+                self.assertFalse(info['cleanupVerified'])
+                self.assertEqual(info['cleanupStatus'], 'unverified')
+                self.assertIn('ReadTimeout', info['diagnostic'])
+                self.assertNotIn('pendingPageIds', info)
+                self.assertEqual(calls, ['run'])
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(bridge.tool_session, 'original')
+                self.assertFalse(bridge.active_tools)
+
+    async def test_stop_deadline_covers_queue_and_inventory_without_cancelling_other_work(self):
+        from unittest.mock import patch
+        for queued in (False, True):
+            calls = []
+            async def stalled(request):
+                calls.append(request)
+                await asyncio.Event().wait()
+            bridge, output = await self.make_bridge(stalled)
+            bridge.initialize, bridge.tool_session = INIT, 'original'
+            if queued:
+                await bridge.tool_lock.acquire()
+            with self.subTest(queued=queued), patch.object(neo_mcp_bridge, 'STOP_CHECK_SECONDS', .08):
+                await asyncio.wait_for(bridge.handle({'jsonrpc':'2.0','id':4,'method':'tools/call','params':{
+                    'name':'workspace_cleanup','arguments':{'action':'check',
+                        'task_id':'10000000-0000-4000-8000-000000000010','stop_hook_active':False}}}), 1)
+                self.assertEqual(bridge.tool_lock.locked(), queued)
+                self.assertEqual(len(calls), 0 if queued else 1)
+                self.assertEqual(len(output), 1)
+                self.assertFalse(bridge.active_tools)
+                result = output[0]['result']
+                self.assertEqual(json.loads(result['content'][0]['text']), {'suppressOutput': True})
+                self.assertFalse(result['structuredContent']['cleanupVerified'])
+                self.assertIn('deadline', result['structuredContent']['diagnostic'])
+                if queued:
+                    bridge.tool_lock.release()
 
     async def test_only_check_connect_error_is_nonblocking(self):
         task_id = '00000000-0000-4000-8000-000000000001'

@@ -1,0 +1,178 @@
+diff --git a/apps/claw-server-rust/src/api/mcp/dispatch.rs b/apps/claw-server-rust/src/api/mcp/dispatch.rs
+--- a/apps/claw-server-rust/src/api/mcp/dispatch.rs
++++ b/apps/claw-server-rust/src/api/mcp/dispatch.rs
+@@ -457,7 +457,10 @@
+             // Hot-load the helpers the agent's owned-tab hosts make relevant, so
+             // the script can call them by name. Cheap-gated when no helpers exist.
+             let preloaded_helpers = match &call.identity {
+-                Some(identity) if is_script => {
++                // Only run consumes SDK helpers. Evaluate holds an ordinary
++                // ownership read lease; looking up helper hosts under that
++                // lease deadlocks with a queued tabs-list prune writer.
++                Some(identity) if call.tool().name == "run" => {
+                     crate::api::mcp::helper_runtime::preload_helpers(
+                         &call.state,
+                         &identity.ownership_key,
+@@ -637,6 +640,84 @@
+         atomic::{AtomicUsize, Ordering},
+     };
+     use tokio::sync::Notify;
++
++    // Both calls use the same page ownership lock. Tokio queues new readers
++    // behind a writer, even if that task already holds a read permit.
++    #[tokio::test]
++    async fn evaluate_and_tabs_list_cannot_deadlock_with_helpers() -> anyhow::Result<()> {
++        use browseros_cdp::{CdpError, CdpEvent, SessionId as CdpSession};
++        use browseros_core::{BrowserSessionHooks, CdpConnection};
++        use tokio::sync::broadcast;
++
++        struct GatedBrowser {
++            events: broadcast::Sender<CdpEvent>,
++            started: Notify,
++            release: Notify,
++            evaluations: AtomicUsize,
++        }
++        impl CdpConnection for GatedBrowser {
++            fn send<'a>(&'a self, method: &'a str, _: Value, _: Option<&'a CdpSession>)
++                -> BoxFuture<'a, Result<Value, CdpError>> {
++                Box::pin(async move {
++                    Ok(match method {
++                        "Browser.getTabs" => {
++                            self.started.notify_one();
++                            self.release.notified().await;
++                            json!({"tabs":[{"tabId":11,"targetId":"t1","url":"https://example.com",
++                                "title":"Example","isActive":true,"isLoading":false,"loadProgress":1.0,
++                                "isPinned":false,"isHidden":false,"windowId":1,"index":0}]})
++                        }
++                        "Target.attachToTarget" => json!({"sessionId":"attached"}),
++                        "Runtime.evaluate" => {
++                            self.evaluations.fetch_add(1, Ordering::SeqCst);
++                            json!({"result":{"type":"number","value":7}})
++                        }
++                        _ => json!({}),
++                    })
++                })
++            }
++            fn send_raw_json<'a>(&'a self, _: &'a str, _: &'a str, _: Option<&'a CdpSession>)
++                -> BoxFuture<'a, Result<String, CdpError>> {
++                Box::pin(async { Ok("{}".to_string()) })
++            }
++            fn events(&self) -> broadcast::Receiver<CdpEvent> { self.events.subscribe() }
++            fn is_connected(&self) -> bool { true }
++            fn connection_epoch(&self) -> u64 { 1 }
++        }
++
++        let mut call = crate::api::mcp::test_support::tool_call(
++            "evaluate", json!({"page":1,"code":"return 7;"})).await?;
++        let root = &call.state.config.browserclaw_dir;
++        std::fs::create_dir_all(root.join("helpers/example.com"))?;
++        assert!(crate::services::helpers::has_any_helpers(root));
++        let cdp = Arc::new(GatedBrowser { events:broadcast::channel(8).0,
++            started:Notify::new(), release:Notify::new(), evaluations:AtomicUsize::new(0) });
++        call.browser_session = Some(BrowserSession::new(cdp.clone(), BrowserSessionHooks::default()));
++        let owner = &call.identity.as_ref().ok_or_else(|| anyhow::anyhow!("session"))?.ownership_key;
++        let ownership = call.state.sessions.ownership();
++        ownership.claim_page(owner.clone(), PageId(1)).await;
++        let mut evaluation = std::pin::pin!(execute_with_cancellation(&call));
++        tokio::select! {
++            _ = &mut evaluation => anyhow::bail!("evaluate returned before Browser.getTabs"),
++            () = cdp.started.notified() => {},
++            () = tokio::time::sleep(std::time::Duration::from_secs(2)) => anyhow::bail!("no browser request"),
++        }
++        let pages = [json!({"page":1})];
++        let mut listing = std::pin::pin!(effects::tabs_list_view::annotate_pages_with_ownership(
++            &call.state, owner, &pages, "page"));
++        // Queue the real tabs writer before getTabs answers. It must not
++        // bypass the physical mutation permit.
++        assert!(futures_util::poll!(&mut listing).is_pending());
++        cdp.release.notify_one();
++        let (result, rows) = tokio::time::timeout(std::time::Duration::from_secs(2),
++            async { tokio::join!(evaluation, listing) }).await?;
++        let DispatchExecution::Completed(outcome) = result else { anyhow::bail!("cancelled"); };
++        assert!(!outcome.result.is_error, "{:?}", outcome.result);
++        assert_eq!(cdp.evaluations.load(Ordering::SeqCst), 1);
++        assert_eq!(rows[0]["ownership"], "mine");
++        assert_eq!(ownership.owner_of_page(&PageId(1)).await.as_ref(), Some(owner));
++        Ok(())
++    }
+
+     static EFFECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+     static OBSERVER_CALLS: AtomicUsize = AtomicUsize::new(0);
+diff --git a/apps/claw-server-rust/src/services/harness_skills.rs b/apps/claw-server-rust/src/services/harness_skills.rs
+--- a/apps/claw-server-rust/src/services/harness_skills.rs
++++ b/apps/claw-server-rust/src/services/harness_skills.rs
+@@ -94,7 +94,8 @@
+     #[test]
+     fn harness_skills_embedded_resource_is_a_self_contained_operating_guide()
+     -> Result<(), Box<dyn std::error::Error>> {
+-        let content = embedded_browserclaw_skill();
++        // The production parser accepts both LF and Windows CRLF.
++        let content = embedded_browserclaw_skill().replace("\r\n", "\n");
+         assert!(content.starts_with("---\nname: browseros-neo\n"));
+         assert!(content.contains("description:"));
+         assert!(content.contains("use BrowserOS neo's tools"));
+diff --git a/apps/claw-server-rust/src/api/mcp/workspace_bound_page.rs b/apps/claw-server-rust/src/api/mcp/workspace_bound_page.rs
+--- a/apps/claw-server-rust/src/api/mcp/workspace_bound_page.rs
++++ b/apps/claw-server-rust/src/api/mcp/workspace_bound_page.rs
+@@ -1108,6 +1108,9 @@
+     }
+     impl Native {
+         fn new() -> Arc<Self> {
++            // Each mock browser reuses target "fresh". Give each a separate
++            // epoch range in the shared edit-watch table, including reconnects.
++            static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+             let (events, _) = broadcast::channel(4);
+             Arc::new(Self {
+                 tabs: Mutex::new(vec![tab(
+@@ -1117,7 +1120,7 @@
+                     "https://prior.test/editor",
+                 )]),
+                 sent: Mutex::new(Vec::new()),
+-                epoch: AtomicU64::new(1),
++                epoch: AtomicU64::new(NEXT_EPOCH.fetch_add(1024, Ordering::Relaxed)),
+                 reset_on_mutation: AtomicBool::new(false),
+                 fail_group: AtomicBool::new(false),
+                 fill_value: Mutex::new(String::new()),
+@@ -1467,7 +1470,7 @@
+                     Some("prior-group"),
+                     "https://prior.test/editor",
+                 ))?,
+-                1,
++                native.connection_epoch(),
+             )
+             .await?;
+         let owner = call
+@@ -1840,9 +1843,10 @@
+     #[tokio::test]
+     async fn dropped_attachment_uses_only_captured_session_and_epoch() -> anyhow::Result<()> {
+         let native = Native::new();
++        let captured_epoch = native.connection_epoch();
+         drop(Attachment {
+             cdp: native.clone(),
+-            epoch: 1,
++            epoch: captured_epoch,
+             session: Some(SessionId::from("physical-fresh")),
+         });
+         tokio::time::timeout(std::time::Duration::from_secs(2), async {
+@@ -1858,10 +1862,10 @@
+         .await
+         .map_err(|e| anyhow::anyhow!("cancel cleanup did not complete: {e}"))?;
+         native.sent.lock().await.clear();
+-        native.epoch.store(2, Ordering::SeqCst);
++        native.epoch.fetch_add(1, Ordering::SeqCst);
+         drop(Attachment {
+             cdp: native.clone(),
+-            epoch: 1,
++            epoch: captured_epoch,
+             session: Some(SessionId::from("physical-fresh")),
+         });
+         tokio::task::yield_now().await;
+@@ -3033,7 +3037,7 @@
+         for stale in [false, true] {
+             let (call, native, first) = opened().await?;
+             if stale {
+-                native.epoch.store(2, Ordering::SeqCst);
++                native.epoch.fetch_add(1, Ordering::SeqCst);
+             }
+             let result = execute(&call).await;
+             assert!(!result.is_error, "{result:?}");
