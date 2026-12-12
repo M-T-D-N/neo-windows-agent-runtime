@@ -118,8 +118,10 @@ class BridgeProtocolTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory(dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as tmp:
             root=Path(tmp).resolve()
-            for name in neo_refresh.sources(neo.ROOT):
-                shutil.copyfile(neo.ROOT/name,root/name)
+            for name,path in neo_refresh.source_paths(neo.ROOT).items():
+                (root/name).parent.mkdir(exist_ok=True)
+                shutil.copyfile(path,root/name)
+            (root/'neo_endpoint_identity.py').touch()
             plan=root/'runtime-plan.json'
             plan.write_text('{}')
             out=[]
@@ -133,7 +135,17 @@ class BridgeProtocolTests(unittest.IsolatedAsyncioTestCase):
             status=dict(jsonrpc='2.0',id=1,method='tools/call',params=dict(name='runtime_status',arguments={}))
             marker=root/'bridge-build.json'
             script=root/'neo_protocol.py'
+            storage=root/'workspace_storage'/'atomic.py'
+            original=storage.read_bytes()
+            storage.write_bytes(original+b'\n# changed\n')
+            marker.write_text(json.dumps(neo_refresh.manifest(root)))
+            self.assertFalse(refresh.consider(bridge,status,[]))
+            self.assertEqual(refresh.status,'restart_required')
             script.write_text(script.read_text(encoding="utf8")+"\nVERSION='refresh-test'\n",encoding="utf8")
+            marker.write_text(json.dumps(neo_refresh.manifest(root)))
+            self.assertFalse(refresh.consider(bridge,status,[]))
+            self.assertEqual(refresh.status,'restart_required')
+            storage.write_bytes(original)
             marker.write_text('{"abi":1,"build":"mismatch"}')
             self.assertFalse(refresh.consider(bridge,status,[]))
             marker.write_text(json.dumps(neo_refresh.manifest(root)))
@@ -160,3 +172,35 @@ class BridgeProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(data['reloadRequired'])
             self.assertNotEqual(data['loadedBuild'],old)
             self.assertNotEqual(protocol.VERSION,'refresh-test')
+
+    async def test_boot_refuses_mixed_import_and_uses_pinned_sources(self):
+        import os, json, shutil, subprocess, tempfile
+        import neo_mcp_bridge as neo
+        import neo_refresh
+        with tempfile.TemporaryDirectory(dir=os.environ['WEB_AUTOMATION_TEST_ROOT']) as tmp:
+            root=Path(tmp).resolve()
+            for name,path in neo_refresh.source_paths(neo.ROOT).items():
+                (root/name).parent.mkdir(exist_ok=True)
+                shutil.copyfile(path,root/name)
+            (root/'neo_endpoint_identity.py').touch()
+            (root/'runtime-plan.json').write_text('{}')
+            storage=root/'workspace_storage'/'atomic.py'
+            original=storage.read_bytes()
+            marker=root/'bridge-build.json'
+            entry=root/'neo_mcp_bridge.py'
+            def run():
+                return subprocess.run([sys.executable,'-B',str(entry)],cwd=root,stdin=subprocess.DEVNULL,
+                                      capture_output=True,timeout=20)
+            marker.write_text(json.dumps(neo_refresh.manifest(root)))
+            storage.write_bytes(original+b'\n# drift')
+            self.assertIn(b'Mixed bridge installation before import',run().stderr)
+            storage.write_bytes(original)
+            with entry.open('a',encoding='utf8') as stream:
+                stream.write("\nif __name__=='neo_mcp_bridge':\n"
+                             "    (ROOT/'workspace_storage'/'atomic.py').write_bytes(b'# replacement')\n"
+                             "    def start(*args): print('WRONG_START')\n")
+            marker.write_text(json.dumps(neo_refresh.manifest(root)))
+            mixed=run()
+            self.assertNotEqual(mixed.returncode,0)
+            self.assertIn(b'Mixed bridge installation during import',mixed.stderr)
+            self.assertNotIn(b'WRONG_START',mixed.stdout)

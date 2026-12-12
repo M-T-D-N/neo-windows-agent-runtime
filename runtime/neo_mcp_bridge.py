@@ -6,6 +6,21 @@ The bridge adds local workflow guidance and opt-in content verification.
 """
 from __future__ import annotations
 
+# The entry script loads only the local bootstrap. The complete bridge runs
+# from the same pinned snapshot as its storage, environment and transport.
+if __name__ == '__main__':
+    import sys
+    from pathlib import Path
+    from importlib.util import module_from_spec, spec_from_file_location
+    root=Path(__file__).resolve().parent
+    loader_path=root/'neo_refresh.py'
+    loader_bytes=loader_path.read_bytes()
+    loader=module_from_spec(spec_from_file_location('neo_refresh',loader_path))
+    sys.modules['neo_refresh']=loader
+    exec(compile(loader_bytes,str(loader_path),'exec'),loader.__dict__)
+    loader.bootstrap(root,loader_bytes)
+    raise SystemExit(0)
+
 import asyncio
 import copy
 from contextlib import asynccontextmanager
@@ -1680,8 +1695,11 @@ class Bridge:
                     if p.get('arguments', {}) != {}:
                         raise ValueError('runtime_status takes no parameters')
                     disk = (await asyncio.to_thread(neo_refresh.manifest, ROOT))['build']
+                    refresh=getattr(self,'refresh',None)
+                    changed=refresh is not None and refresh.plan_path.read_bytes()!=refresh.original_plan
                     state = dict(version=neo_protocol.VERSION, loadedBuild=LOADED_BUILD, diskBuild=disk,
-                                 reloadRequired=disk != LOADED_BUILD, browserProbed=False,
+                                 reloadRequired=disk != LOADED_BUILD or changed or getattr(refresh,'status','')
+                                    in ('restart_required','verification_failed','manifest_unavailable'), browserProbed=False,
                                  refreshStatus=getattr(getattr(self,'refresh',None),'status','standalone'),
                                  inventoryRequired=self.reset_requires_inventory,
                                  metrics=self.metrics.report())
@@ -2385,8 +2403,8 @@ class Bridge:
         await self.client.aclose()
 
 
-async def main(plan_path=ROOT / "runtime-plan.json"):
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+async def main(plan_path=ROOT / "runtime-plan.json", *, plan_bytes=None, snapshot=None):
+    plan = json.loads(plan_bytes if plan_bytes is not None else plan_path.read_bytes())
     started_at = datetime.now(timezone.utc).isoformat()
 
     def record_exit(reason):
@@ -2408,7 +2426,7 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
     parser.add_argument('--task-id', default=os.environ.get('WORKSPACE_NEO_TASK_ID') or os.environ.get('CODEX_THREAD_ID'))
     parser.add_argument('--client', choices=('codex','agy'), default='codex')
     args = parser.parse_args()
-    catalog = json.loads((ROOT / 'official-tools.json').read_text(encoding='utf-8'))
+    catalog = json.loads(snapshot['official-tools.json'] if snapshot else (ROOT / 'official-tools.json').read_bytes())
     if catalog.get('server_sha256') != plan['server_override']['sha256']:
         raise UpstreamError('Official schema catalog does not match the approved server; refresh it without launching a browser')
     from neo_endpoint_identity import transport_browser_identity
@@ -2420,7 +2438,7 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
                     endpoint_guard=lambda endpoint: transport_browser_identity(plan, endpoint),
                     state_root=Path(plan['ledger_root']) / 'task-tabs' / args.client, task_id=args.task_id)
     loop = asyncio.get_running_loop()
-    bridge.refresh=neo_refresh.Refresh(ROOT,plan_path,LOADED_BUILD)
+    bridge.refresh=neo_refresh.Refresh(ROOT,plan_path,LOADED_BUILD,snapshot=snapshot,plan=plan_bytes)
     if sys.platform == 'win32' and isinstance(loop, GuardedProactorEventLoop):
         loop.on_wakeup_eof = lambda: record_exit('windows_loop_wakeup_eof')
     pending: set[asyncio.Task] = set()
@@ -2458,13 +2476,13 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
             loop.on_wakeup_eof = None
 
 
-if __name__ == "__main__":
+def start(plan_bytes,snapshot):
     # MCP stdio is UTF-8 regardless of Windows' locale or a client's Python flags.
     # AGY starts this executable without Codex's -X utf8 option.
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     if sys.platform == "win32":
         with asyncio.Runner(loop_factory=GuardedProactorEventLoop) as runner:
-            runner.run(main())
+            runner.run(main(plan_bytes=plan_bytes,snapshot=snapshot))
     else:
-        asyncio.run(main())
+        asyncio.run(main(plan_bytes=plan_bytes,snapshot=snapshot))

@@ -29,7 +29,9 @@ per page. Inspect counts and truncation. Each page returns at most 100 matches
 per selector and 2,048 text characters in total. Editable fields and containers
 holding form controls omit text. Use only non-sensitive selectors. The document
 must remain stable. For readiness use `wait_until` on one page with an optional
-`timeoutMs` of 100 to 10,000. Check `matched` before continuing. After edits
+`timeoutMs` of 100 to 10,000. DOM events and a 60 ms sample interval also
+cover CSS changes. Very short transitions or throttled timers may be missed.
+Check `matched` and revalidate the target before acting. After edits
 use `diff` against a prior snapshot. Refresh the snapshot after navigation.
 Reuse a proven bulk read where it already performs well.
 

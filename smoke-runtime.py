@@ -198,8 +198,17 @@ def verify_observations(client,page,url):
     client.run(page,"return await p.evaluate(()=>{setTimeout(()=>document.querySelector('#fixture-rows').className='ready',1200);return true;});")
     if not value('wait_until',pages=[dict(job,selectors=['#fixture-rows.ready'])],timeoutMs=4000)['matched']:
         raise RuntimeError("Late readiness missed")
+    client.run(page,"""return await p.evaluate(()=>{
+        const node=document.querySelector('#fixture-rows');
+        node.style.visibility='hidden';
+        node.animate([{visibility:'visible'},{visibility:'visible'}],
+            {delay:1300,duration:1500,fill:'none'});
+        return true;
+    });""")
+    if not value('wait_until',pages=[dict(job,selectors=['#fixture-rows'])],timeoutMs=4500)['matched']:
+        raise RuntimeError("Transient CSS visibility missed without a DOM mutation")
     client.run(page,"return await p.evaluate(()=>document.getElementById('fixture-rows').remove());")
-    return dict(observationRows=100, batchSeconds=round(seconds,4), conditionTimeoutVerified=True,
+    return dict(observationRows=100, batchSeconds=round(seconds,4), conditionTimeoutVerified=True, cssOnlyVisible=True,
                 loadedBuild=status['loadedBuild'], unicodeLabel=True, independentPages=True, **baseline)
 
 
