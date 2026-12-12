@@ -18,7 +18,15 @@ import psutil
 
 def verify_multiline_editor(client, page, url):
     """Use only the private loopback fixture after its saved draft was verified."""
-    for alter in (False, True):
+    # The renderer uses two LFs per paragraph; the fixture discards blank
+    # lines. Only exact display text or exact plain paragraph lines may pass.
+    for value, alter, accept in (
+        ("one  two\nthree\nfour", False, True),
+        ("one  two\n\nthree\n\nfour", False, True),
+        ("one  two\n\nthree\nfour", False, False),
+        ("one  two\n\n\nthree\n\nfour", False, False),
+        ("one  two\nthree\nfour", True, False),
+    ):
         if client.page(url) != page:
             raise RuntimeError("Fixture changed before editor test")
         setup = """const el=document.createElement('div');
@@ -29,7 +37,7 @@ def verify_multiline_editor(client, page, url):
             el.onbeforeinput=e=>{
               if(e.inputType!=='insertText'||!e.data)return;
               e.preventDefault(); el.dataset.edits=String(Number(el.dataset.edits)+1);
-              el.replaceChildren(...e.data.split('\\n').map(line=>{
+              el.replaceChildren(...e.data.split(/\\n+/).map(line=>{
                 const p=document.createElement('p');p.textContent=line+(ALTER?'x':'');return p;}));
             };return true;"""
         client.tool("evaluate", page=page, code=setup.replace("ALTER", json.dumps(alter)), **client.page_args)
@@ -38,13 +46,13 @@ def verify_multiline_editor(client, page, url):
         if not m:
             raise RuntimeError("Fixture textbox unavailable")
         try:
-            client.tool("act", kind="fill", fields=[{"ref":m[1], "value":"one  two\nthree\nfour"}],
+            client.tool("act", kind="fill", fields=[{"ref":m[1], "value":value}],
                         page=page, **client.page_args)
         except RuntimeError as error:
-            if not alter or "did not retain the requested value" not in str(error):
+            if accept or "did not retain the requested value" not in str(error):
                 raise
         else:
-            if alter:
+            if not accept:
                 raise RuntimeError("Altered editor content was accepted")
         verify = """const el=document.getElementById('plain-editor');
             const lines=Array.from(el.children,p=>p.textContent);
@@ -269,7 +277,8 @@ def exercise(runtime, plan, client_kind, fixture_root, env):
                     or response.json()["title"] != http.get(draft_url).json()["title"]):
                     raise RuntimeError("Saved draft did not reopen after browser restart")
                 verify_multiline_editor(client, page, url)
-                evidence.update(plainParagraphsVerified=True, alteredInputRejected=True)
+                evidence.update(plainParagraphsVerified=True, alteredInputRejected=True,
+                                exactDoubleNewlinesPreserved=True, droppedBlankLinesRejected=True)
                 client.tool("tabs", action="close", page=page, **client.page_args)
                 if client.page(url) is not None or any(
                     item["id"] == restored for item in http.get(f"http://127.0.0.1:{plan['cdp_port']}/json/list").json()

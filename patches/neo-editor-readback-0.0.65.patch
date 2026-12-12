@@ -1,6 +1,39 @@
 --- a/crates/browseros-core/src/input/geometry.rs
 +++ b/crates/browseros-core/src/input/geometry.rs
-@@ -279,5 +279,24 @@
+@@ -264,6 +264,31 @@
+     backend_node_id: i64,
+ ) -> Result<String, CoreError> {
++    read_input_values(session, backend_node_id).await.map(|(raw, _)| raw)
++}
++
++// Compare both readings from one DOM observation. Existing exact matches
++// always win. An append has an existing prefix whose line conventions are
++// unknown, so it only accepts the original rendered representation.
++pub(super) async fn input_matches(
++    session: &ProtocolSession,
++    backend_node_id: i64,
++    expected: &str,
++    replace: bool,
++) -> Result<bool, CoreError> {
++    let (raw, plain) = read_input_values(session, backend_node_id).await?;
++    Ok(raw == expected || (replace && plain.as_deref() == Some(expected)))
++}
++
++async fn read_input_values(
++    session: &ProtocolSession,
++    backend_node_id: i64,
++) -> Result<(String, Option<String>), CoreError> {
+     let value = call_on_element(session, backend_node_id, READ_INPUT_VALUE_JS, None).await?;
+-    value.as_str().map(ToString::to_string).ok_or_else(|| {
++    if let Some(items) = value.as_array() {
++        if let [Value::String(raw), Value::String(plain)] = items.as_slice() {
++            return Ok((raw.clone(), Some(plain.clone())));
++        }
++    }
++    value.as_str().map(|raw| (raw.to_string(), None)).ok_or_else(|| {
+         CoreError::Message("Could not read the field value. Take a new snapshot.".to_string())
+     })
+@@ -279,5 +304,24 @@
      if (!this.isContentEditable) return null;
      if (this.childNodes.length === 1 && this.firstChild.nodeName === 'BR') return '';
 -    return this.innerText;
@@ -21,8 +54,25 @@
 +            if (!text || /[\r\n]/.test(text) || p.innerText !== text) return rendered;
 +            lines.push(text);
 +        }
-+        if (rendered === lines.join('\n\n')) return lines.join('\n');
++        if (rendered === lines.join('\n\n')) return [rendered, lines.join('\n')];
 +    }
 +    return rendered;
  }
  "#;
+--- a/crates/browseros-core/src/input/fill.rs
++++ b/crates/browseros-core/src/input/fill.rs
+@@ -6,5 +6,6 @@
+     Input, InputTarget, Point,
+     geometry::{
+-        call_on_element, focus_element_js, get_element_center, get_input_value, scroll_into_view,
++        call_on_element, focus_element_js, get_element_center, get_input_value, input_matches,
++        scroll_into_view,
+     },
+     keyboard::press_combo,
+@@ -101,5 +102,5 @@
+         // edit is canceled; fill promises the value, not application readiness.
+         // Keep values out of errors, since either side may contain a password.
+-        if get_input_value(session, target.backend_node_id).await? != expected {
++        if !input_matches(session, target.backend_node_id, &expected, clear).await? {
+             return Err(CoreError::Message(
+                 "The field did not retain the requested value. It may reject or normalize input."
