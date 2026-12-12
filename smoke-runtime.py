@@ -160,6 +160,25 @@ def verify_observations(client,page,url):
         raise RuntimeError("Missing fixture field")
     if value('wait_until',pages=[dict(job,selectors=['#not-present'])],timeoutMs=150)['matched']:
         raise RuntimeError("A timeout was treated as a match")
+    # Run the exact generated expression in the fixture renderer. Start a
+    # synchronous 150 ms task immediately after arming it so neither the
+    # observer nor the expiry timer can run until the new element exists.
+    import runpy
+    compile_plan=runpy.run_path(str(client.runtime/'neo_observation.py'))['compile_plan']
+    for budget,expected_match in [(100,False),(500,True)]:
+        test_job=dict(job,selectors=['#fixture-late'])
+        probe=compile_plan('wait_until',dict(pages=[test_job],timeoutMs=budget))
+        marker='contextId:world.executionContextId,expression,'
+        if probe['code'].count(marker)!=1:
+            raise RuntimeError("Unexpected observation call")
+        wrapper="""contextId:world.executionContextId,expression:
+          '(async()=>{const observing='+expression+';'+
+          'const start=performance.now();while(performance.now()-start<150){}'+
+          'const el=document.createElement("div");el.id="fixture-late";el.textContent="ready";document.body.appendChild(el);'+
+          'try{return await observing;}finally{el.remove();}})()',"""
+        probe['code']=probe['code'].replace(marker,wrapper)
+        if value('run',**probe)['matched'] is not expected_match:
+            raise RuntimeError("Late observer crossed the monotonic deadline")
     client.run(page, """return (await p.evaluate(()=>{
         const host=document.createElement('aside');host.id='fixture-rows';
         for(let i=0;i<100;i++){const row=document.createElement('div');
@@ -209,6 +228,7 @@ def verify_observations(client,page,url):
         raise RuntimeError("Transient CSS visibility missed without a DOM mutation")
     client.run(page,"return await p.evaluate(()=>document.getElementById('fixture-rows').remove());")
     return dict(observationRows=100, batchSeconds=round(seconds,4), conditionTimeoutVerified=True, cssOnlyVisible=True,
+                rendererDelayMs=150, deadlineBudgetsVerified=[100,500],
                 loadedBuild=status['loadedBuild'], unicodeLabel=True, independentPages=True, **baseline)
 
 

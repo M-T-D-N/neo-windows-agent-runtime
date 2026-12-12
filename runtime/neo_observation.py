@@ -89,11 +89,12 @@ const values=await Promise.all(plan.pages.map(async (job,i)=>{
     'if (location.href!==url || window!==top) throw Error("Document changed");'+
     'function visible(el){return el.getClientRects().length>0 && el.checkVisibility({opacityProperty:true,visibilityProperty:true});}'+
     'function ready(){return selectors.every(s=>Array.from(document.querySelectorAll(s)).some(visible));}'+
-    'let matched=wait && ready();if(wait && !matched)matched=await new Promise((resolve,reject)=>{'+
+    'const deadline=performance.now()+wait;let matched=false;if(wait)matched=await new Promise((resolve,reject)=>{'+
     'let done=false; function finish(value,err){if(done)return; done=true;observer.disconnect();clearInterval(poll);clearTimeout(timer);if(err)reject(err);else resolve(value);}'+
-    'function sample(last=false){if(done)return;try{const ok=ready();if(ok||last)finish(ok);}catch(e){finish(false,e);}}'+
+    'function sample(){if(done)return;if(performance.now()>=deadline)return finish(false);'+
+    'try{const ok=ready();if(performance.now()>=deadline)finish(false);else if(ok)finish(true);}catch(e){finish(false,e);}}'+
     'const observer=new MutationObserver(()=>sample());const poll=setInterval(sample,60);'+
-    'const timer=setTimeout(()=>sample(true),wait);observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});'+
+    'const timer=setTimeout(()=>finish(false),Math.max(0,deadline-performance.now()));observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});'+
     'sample();});'+
     'if(location.href!==url)throw Error("Document changed");'+
     'if(wait)return {matched};'+
