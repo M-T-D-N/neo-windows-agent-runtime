@@ -102,7 +102,7 @@ class TaskState:
                 entries[key] = entry
         return list(entries.values())
 
-    def save(self, session, pages, groups, retained=None, *, native_targets=None, recovery=None, native_recoveries=()):
+    def save(self, session, pages, groups, retained=None, *, native_targets=None, recovery=None, native_recoveries=(), verified_navigation=None):
         if not self.task_id:
             return
         missing = self.restored_candidates(pages, groups, native_targets=native_targets, observed_session=session)
@@ -138,7 +138,11 @@ class TaskState:
                 raise ValueError('Credential-bearing URL cannot be stored; preserve existing binding')
         group_ids = {p.get('groupId') for p in selected}
         matched = [g for g in groups if g.get('id', g.get('groupId')) in group_ids]
+        attempt = self.record.get('navigation_attempt')
+        if attempt and (attempt != verified_navigation or attempt['session'] != session):
+            raise ValueError('Pending navigation requires exact ownership and history recheck')
         updated = dict(self.record, session=session, pages_session=session, pages=selected, groups=matched)
+        updated.pop('navigation_attempt',None)
         updated['prior_bindings'] = [p for p in self.record.get('prior_bindings', [])
                                      if p.get('targetId') not in mine]
         if retained is not None:
@@ -254,9 +258,12 @@ class TaskState:
                 passive_pages = self.passive_pages(disk or updated)
             if administrator_reset:
                 updated.pop('restore_attempt', None)
+                updated.pop('navigation_attempt', None)
                 passive_pages = None
             if retire_binding and (updated.get('restore_attempt') or {}).get('priorGroupId') == updated['retired_bindings'][-1]['groupId']:
                 updated.pop('restore_attempt', None)
+            if retire_binding and (updated.get('navigation_attempt') or {}).get('groupId') == updated['retired_bindings'][-1]['groupId']:
+                updated.pop('navigation_attempt', None)
             scope = None if passive_pages is None else dict(revision=revision+1, pages=passive_pages)
             if outputs_only:
                 # An output receipt cannot write a cached page binding back.
@@ -658,7 +665,7 @@ class TaskState:
             prior=[{k:p[k] for k in ('tabId','targetId','url')} for p in old],
             expected=[dict(targetId=t,url=u) for t,u in sorted(expected.items())])
 
-    def navigation_candidate(self, pages, groups, targets, generation, group_id, *, preview_session=None):
+    def navigation_candidate(self, pages, groups, targets, generation, group_id, *, preview_session=None, claimed=False):
         """Identify a single changed link, never grant authority from the URL."""
         record = self.record
         prior = record.get('pages_session')
@@ -700,8 +707,9 @@ class TaskState:
         for page in live:
             original = saved[page['targetId']]
             proof = original.get('restoreProof') or {}
-            if (page.get('ownership') != 'user' or page.get('ownerAgentId') is not None
-                    or type(page.get('pageId')) is not int or type(page.get('tabId')) is not int
+            valid_owner = (page.get('ownership') == 'mine' if claimed else
+                           page.get('ownership') == 'user' and page.get('ownerAgentId') is None)
+            if (not valid_owner or type(page.get('pageId')) is not int or type(page.get('tabId')) is not int
                     or page.get('windowId') != group[0]['windowId']
                     or any(page.get(k) != original.get(k) for k in ('groupId','windowId','tabId'))
                     or not isinstance(proof,dict) or proof.get('browser') != list(generation)
@@ -759,6 +767,7 @@ class TaskState:
     def reconciliation(self, pages, groups, *, recovery=None, allow_expired=False, native_targets=None):
         """Return unique proven groups or unresolved conflicts, without mutations."""
         selected = self.recovery_group(recovery, pages, groups) if recovery is not None else None
+        attempt = self.record.get('navigation_attempt')
         if not self.record or not self.record['pages']:
             return [], []
         physical = {p['targetId']:p for p in pages if p.get('targetId')}
@@ -772,6 +781,9 @@ class TaskState:
         for old_id in {p.get('groupId') for p in self.record['pages']}:
             old = [p for p in self.record['pages'] if p.get('groupId') == old_id]
             old_targets = {p['targetId'] for p in old}
+            if attempt and attempt['groupId'] == old_id:
+                unresolved.append(dict(groupId=old_id,reason='Native claim pending exact navigation recheck'))
+                continue
             if old_targets.intersection(physical_targets).difference(physical):
                 unresolved.append({'groupId':old_id,
                     'reason':'Recorded physical target is missing from SDK inventory; no URL-based claim'})

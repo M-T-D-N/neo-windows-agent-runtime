@@ -71,9 +71,38 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
         b.read_restoration_keys = AsyncMock(return_value={'b':NEW})
         b.task_state.checkpoint_session(b.tool_session)
 
-    async def resume(self):
+    async def resume(self, *, selected=True):
+        recovery = None
+        if selected:
+            recovery = dict(prior_group_id='g',group_id='g',reason='Explicitly selected the two verified test tabs',
+                pages=[dict(targetId=p['targetId'],url=p['url']) for p in self.live if p.get('groupId')=='g'])
         async with self.b.browser_operation(exclusive=True) as guard:
-            return await self.b.prepare_task(allow_expired=True,auto_guard=guard)
+            return await self.b.prepare_task(allow_expired=True,auto_guard=guard,recovery=recovery)
+
+    async def test_read_then_manual_link_never_grants_ownership(self):
+        self.proof['started'] = 11000  # 200 ms after the read completed
+        for name in ['evaluate','input.click']:
+            self.conn.execute('UPDATE tool_dispatches SET tool_name=?',(name,))
+            self.conn.commit()
+            with self.assertRaises((ValueError,UpstreamError)):
+                await self.resume(selected=False)
+        self.assertEqual(self.calls,[])
+        self.assertNotIn('navigation_attempt',self.b.task_state.read_record())
+
+    async def test_unknown_rpc_followed_by_mine_is_rechecked_without_repeating(self):
+        original = self.b.internal_tool
+        async def lost(name,args,**kwargs):
+            result = await original(name,args,**kwargs)
+            if name=='tabs':
+                raise UpstreamError('lost response')
+            return result
+        self.b.internal_tool = lost
+        with self.assertRaisesRegex(UpstreamError,'lost response'):
+            await self.resume()
+        self.assertIn('navigation_attempt',self.b.task_state.read_record())
+        self.assertTrue(all(p['ownership']=='mine' for p in self.live))
+        self.assertEqual((await self.resume(selected=False))['navigationRecoveredGroupId'],'g')
+        self.assertEqual(len(self.calls),1)
 
     async def test_same_physical_group_proves_one_navigation_and_reclaims_once(self):
         value = await self.resume()
@@ -81,11 +110,11 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls,[dict(action='reclaim_expired',groupId='g',
             priorSession='original',expected=[dict(targetId=p['targetId'],url=p['url']) for p in self.live])])
         self.assertEqual(self.b.task_state.read_record()['pages'][1]['url'],self.live[1]['url'])
-        await self.resume()
+        await self.resume(selected=False)
         self.assertEqual(len(self.calls),1)
 
     async def test_no_implicit_reclaim_or_takeover(self):
-        with self.assertRaises(UpstreamError):
+        with self.assertRaises((ValueError,UpstreamError)):
             await self.b.prepare_task()
         for changes in [dict(ownership='other-agent'),dict(ownerAgentId='foreign'),
                         dict(windowId=77),dict(tabId=123),dict(groupId='moved'),
@@ -93,7 +122,7 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(changes=changes):
                 original = self.live[1]
                 self.live[1] = dict(original,**changes)
-                with self.assertRaises(UpstreamError):
+                with self.assertRaises((ValueError,UpstreamError)):
                     await self.resume()
                 self.live[1] = original
         self.assertEqual(self.calls,[])
@@ -103,22 +132,22 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(changes=changes):
                 proof = self.proof
                 self.proof = dict(proof,**changes)
-                with self.assertRaises(UpstreamError):
+                with self.assertRaises((ValueError,UpstreamError)):
                     await self.resume()
                 self.proof = proof
         self.live.append(dict(self.live[1],pageId=45,ownership='other-agent',ownerAgentId='writer'))
-        with self.assertRaises(UpstreamError):
+        with self.assertRaises((ValueError,UpstreamError)):
             await self.resume()
         self.live.pop()
         self.conn.execute('DELETE FROM tool_dispatches')
         self.conn.commit()
-        with self.assertRaises(UpstreamError):
+        with self.assertRaises((ValueError,UpstreamError)):
             await self.resume()
         self.assertEqual(self.calls,[])
 
     async def test_no_save_without_confirmed_native_ownership(self):
         self.claim = False
-        with self.assertRaises(UpstreamError):
+        with self.assertRaises((ValueError,UpstreamError)):
             await self.resume()
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.b.task_state.read_record()['pages_session'],'original')
@@ -138,11 +167,11 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_or_ambiguous_continuity_never_calls_native_reclaim(self):
         self.b.endpoint_browser = (123,457.0)
-        with self.assertRaises(UpstreamError):
+        with self.assertRaises((ValueError,UpstreamError)):
             await self.resume()
         self.b.endpoint_browser = (123,456.0)
         self.live.append(dict(self.live[1],groupId='duplicate',tabId=47,targetId='copy'))
-        with self.assertRaises(UpstreamError):
+        with self.assertRaises((ValueError,UpstreamError)):
             await self.resume()
         self.live.pop()
         original = self.b.inventory
@@ -151,7 +180,7 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
                 self.live[0].update(ownership='other-agent',ownerAgentId='writer')
             return await original(**kwargs)
         self.b.inventory = raced
-        with self.assertRaises(UpstreamError):
+        with self.assertRaises((ValueError,UpstreamError)):
             await self.resume()
         self.assertEqual(self.calls,[])
         self.assertEqual(self.b.task_state.read_record()['pages_session'],'original')
@@ -169,7 +198,7 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
         b.post = AsyncMock(return_value={'result':{'structuredContent':{'ok':True,'value':self.live}}})
         v = await b.review_task_tabs(dict(action='check',task_id=TASK,stop_hook_active=False))
         self.assertEqual(v['cleanupStatus'],'navigation_verification_required')
-        self.assertIn('plain workspace_cleanup resume',v['reason'])
+        self.assertIn('explicit',v['reason'])
         self.assertEqual(self.calls,[])
         self.assertNotIn(key,b.cleanup.review_required)
 
@@ -209,6 +238,32 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
             await self.resume()
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.b.task_state.read_record()['pages_session'],'original')
+
+        b = self.b
+        self.assertTrue(all(p['ownership']=='mine' for p in self.live))
+        pending = b.task_state.read_record()['navigation_attempt']
+        self.assertEqual(pending['phase'],'confirmed')
+        b.post = AsyncMock(return_value={'result':{'structuredContent':{'ok':True,'value':self.live}}})
+        v = await b.review_task_tabs(dict(action='check',task_id=TASK,stop_hook_active=False))
+        self.assertEqual(v['cleanupStatus'],'navigation_recheck_required')
+        self.assertEqual(b.task_state.read_record()['pages_session'],'original')
+        with self.assertRaises((UpstreamError,ValueError)):
+            await b.prepare_task()
+        with self.assertRaises(UpstreamError):
+            await self.resume(selected=False)
+        b.read_restoration_keys.return_value = {'b':NEW}
+        self.proof['current'] = KEY
+        with self.assertRaises(UpstreamError):
+            await self.resume(selected=False)
+        self.proof['current'] = NEW
+        self.live[0]['ownership'] = 'user'
+        with self.assertRaises(UpstreamError):
+            await self.resume(selected=False)
+        self.live[0]['ownership'] = 'mine'
+        await self.resume(selected=False)
+        self.assertNotIn('navigation_attempt',b.task_state.read_record())
+        self.assertEqual(b.task_state.read_record()['pages_session'],'successor')
+        self.assertEqual(len(self.calls),1)
 
     async def test_initial_stop_preview_never_acts_as_session_proof(self):
         state = self.b.task_state

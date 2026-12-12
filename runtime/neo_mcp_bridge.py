@@ -968,11 +968,11 @@ class Bridge:
                          reason='Verified normal browser close and matching restored navigation history')
         return selection, actual
 
-    async def navigation_recovery(self, info, group_id, guard):
+    async def navigation_recovery(self, info, group_id, guard, *, claimed=False):
         """A URL drift is recoverable only through the exact native released-tab check."""
         state = self.task_state
         candidate = state.navigation_candidate(info['pages'], info['groups'], info.get('targets'),
-                                               self.endpoint_browser, group_id)
+                                               self.endpoint_browser, group_id, claimed=claimed)
         if not candidate or not self.server_database or self.tool_session != state.record.get('session'):
             return
         guard.require_exclusive(state.browser_operation().path)
@@ -1009,13 +1009,71 @@ class Bridge:
             return
         latest = await self.inventory(observation_session=self.tool_session)
         if (state.read_record() != before or state.navigation_candidate(
-                latest['pages'], latest['groups'], latest.get('targets'), self.endpoint_browser, group_id) != candidate):
+                latest['pages'], latest['groups'], latest.get('targets'), self.endpoint_browser, group_id, claimed=claimed) != candidate):
             raise UpstreamError('Navigation evidence changed before recovery; preserve the original binding')
         if (self.task_state.reconciliation(latest['pages'], latest['groups'], native_targets=latest['targets'])
                 != state.reconciliation(info['pages'], info['groups'], native_targets=info['targets'])):
             raise UpstreamError('Other task groups changed during navigation verification; preserve all bindings')
         expected = [dict(targetId=p['targetId'],url=p['url']) for p in latest['pages'] if p.get('groupId') == group_id]
         return dict(groupId=group_id,priorSession=before['pages_session'],expected=expected), {page['targetId']:current}
+
+    async def reconcile_link(self, info, group_id, guard, selection):
+        """Exact designation authorizes the claim. A dispatch timestamp never does."""
+        state = self.task_state
+        attempt = state.record.get('navigation_attempt')
+        if attempt and (selection is not None or attempt['session'] != self.tool_session):
+            raise UpstreamError('Use plain resume on the recorded successor to verify the pending claim')
+        if not attempt:
+            if not selection or selection.get('prior_group_id') != group_id:
+                raise UpstreamError('A changed destination needs explicit exact group selection')
+            selected, _ = state.recovery_group(selection, info['pages'], info['groups'])
+            if selected != group_id:
+                raise UpstreamError('Navigation selection must name the exact original group')
+        proven = await self.navigation_recovery(info,group_id,guard,claimed=bool(attempt))
+        if not proven:
+            raise UpstreamError('Unverified navigation or owner; preserve the original binding')
+        request, entries = proven
+        digest = {t:sha256(key.encode('ascii')).hexdigest() for t,key in entries.items()}
+        expected = {p['targetId']:p['url'] for p in request['expected']}
+        receipt = dict(groupId=group_id,session=self.tool_session,priorSession=request['priorSession'],
+                       urls=expected,history=digest)
+        if attempt:
+            if attempt != dict(receipt,phase=attempt.get('phase')) or attempt.get('phase') not in ('pending','confirmed'):
+                raise UpstreamError('Navigation receipt changed; preserve the original binding')
+        else:
+            # Seal the selected destination before the RPC, including the lost-response case.
+            attempt = dict(receipt,phase='pending')
+            updated = dict(state.record,navigation_attempt=attempt)
+            state._write_record(updated,passive_pages=None)
+            state.record = updated
+            await self.internal_tool('tabs',dict(action='reclaim_expired',**request),
+                                     observation_session=self.tool_session)
+        live = await self.inventory(observation_session=self.tool_session)
+        pair = state.navigation_candidate(live['pages'],live['groups'],live.get('targets'),
+                                          self.endpoint_browser,group_id,claimed=True)
+        targets = {p['targetId']:p['url'] for p in live['pages'] if p.get('groupId')==group_id}
+        if (not pair or targets != expected or receipt['session'] != self.tool_session
+                or state.read_record() != state.record):
+            raise UpstreamError('Native navigation claim unverified; preserve the original binding')
+        if attempt['phase'] != 'confirmed':
+            attempt = dict(receipt,phase='confirmed')
+            updated = dict(state.record,navigation_attempt=attempt)
+            state._write_record(updated)
+            state.record = updated
+        await self.attach_restoration_proofs(live, unique_addresses=True)
+        verified = {p['targetId']:(p.get('restoreProof') or {}).get('historyKey')
+                    for p in live['pages'] if p.get('targetId') in digest}
+        if verified != digest or self.tool_session != receipt['session']:
+            raise UpstreamError('Restored navigation or URL uniqueness changed after native ownership validation; preserve prior binding')
+        # A later observation must not discharge another task group.
+        candidates, conflicts = state.reconciliation(live['pages'], live['groups'], native_targets=live['targets'])
+        if candidates or [c['groupId'] for c in conflicts] != [group_id]:
+            raise UpstreamError('Other groups changed during navigation recovery')
+        state.save(self.tool_session,live['pages'],live['groups'],native_targets=live['targets'],
+                   verified_navigation=attempt)
+        self.task_prepared = True
+        live['navigationRecoveredGroupId'] = group_id
+        return live
 
     async def prepare_task(self, *, claim=True, recovery=None, allow_expired=False, auto_guard=None):
         if not self.task_state:
@@ -1026,6 +1084,16 @@ class Bridge:
         self.task_state.checkpoint_session(self.tool_session)
         tabs_schema = next((tool.get('inputSchema',{}) for tool in self.catalog['catalog']['tools'] if tool.get('name')=='tabs'), {})
         actions = tabs_schema.get('properties',{}).get('action',{}).get('enum',[])
+        pending = self.task_state.record.get('navigation_attempt')
+        if pending or (isinstance(recovery,dict) and recovery.get('prior_group_id') == recovery.get('group_id')):
+            candidates, conflicts = self.task_state.reconciliation(info['pages'],info['groups'],
+                                                                   native_targets=info.get('targets'))
+            group_id = (pending or {}).get('groupId') or recovery.get('group_id')
+            if pending or (len(conflicts)==1 and conflicts[0]['groupId']==group_id):
+                if (not claim or auto_guard is None or not allow_expired or 'reclaim_expired' not in actions
+                        or candidates or [c['groupId'] for c in conflicts] != [group_id]):
+                    raise UpstreamError('Navigation claim requires an exclusive exact resume')
+                return await self.reconcile_link(info,group_id,auto_guard,recovery)
         missing = []
         restore_entries = None
         retry_entries = None
@@ -1053,15 +1121,6 @@ class Bridge:
                 else:
                     hint = 'Explicit human designation required for groups with candidates; ' + hint
                 raise UpstreamError(hint + self.restored_binding_details(missing))
-        navigation_group = navigation_entries = None
-        if (len(conflicts) == 1 and not candidates and not missing and recovery is None
-                and auto_guard is not None and claim and allow_expired and 'reclaim_expired' in actions):
-            proven = await self.navigation_recovery(info, conflicts[0]['groupId'], auto_guard)
-            if proven:
-                request, navigation_entries = proven
-                navigation_group = request['groupId']
-                expired[navigation_group] = request
-                candidates, conflicts = [navigation_group], []
         if conflicts:
             raise PriorTaskConflict(conflicts)
         if candidates and not claim:
@@ -1155,17 +1214,11 @@ class Bridge:
                     raise UpstreamError('Restored task recovery remains unverified; preserve prior binding')
                 continue
             if group_id in expired and 'reclaim_expired' in actions:
-                observation = {'observation_session':self.tool_session} if navigation_group else {}
-                previous_group = {(p.get('tabId'),p.get('windowId'),p['targetId'])
-                                  for p in info['pages'] if p.get('groupId') == group_id}
-                await self.internal_tool('tabs',dict(action='reclaim_expired',**expired[group_id]), **observation)
-                info = await self.inventory(**observation)
+                await self.internal_tool('tabs',dict(action='reclaim_expired',**expired[group_id]))
+                info = await self.inventory()
                 expected = {p['targetId']:p['url'] for p in expired[group_id]['expected']}
                 aliases = [p for p in info['pages'] if p.get('targetId') in expected]
                 owned = {p['targetId'] for p in aliases if p.get('ownership') == 'mine'}
-                if (navigation_group and (len(aliases) != len(expected) or
-                        {(p.get('tabId'),p.get('windowId'),p['targetId']) for p in aliases} != previous_group)):
-                    raise UpstreamError('Navigation recovery physical membership changed; preserve prior bindings')
                 if (owned != set(expected) or {p.get('targetId') for p in info['pages']
                         if p.get('groupId') == group_id} != set(expected) or any(other_owner(p)
                         or p.get('groupId') != group_id or p.get('url') != expected[p['targetId']]
@@ -1215,7 +1268,7 @@ class Bridge:
                 native_targets=info.get('targets'))
             if remaining or conflicts:
                 raise UpstreamError('Selected group recovery remains unverified; preserve prior bindings')
-        verified_entries = restore_entries or retry_entries or navigation_entries
+        verified_entries = restore_entries or retry_entries
         await self.attach_restoration_proofs(info, unique_addresses=bool(verified_entries))
         if verified_entries:
             verified = {p['targetId']: (p.get('restoreProof') or {}).get('historyKey')
@@ -1227,8 +1280,6 @@ class Bridge:
         self.task_prepared = True
         if restore_entries:
             info['autoRestoredGroupId'] = recovery['group_id']
-        if navigation_group:
-            info['navigationRecoveredGroupId'] = navigation_group
         return info
 
     async def remember_task(self, *, info=None):
@@ -1581,8 +1632,8 @@ class Bridge:
                 cleanup_tool['description'] = RECONNECT_GUIDANCE + cleanup_tool['description']
                 if self.server_database:
                     cleanup_tool['description'] += (
-                        ' For navigation_verification_required use a fresh tabs list and plain resume once. '
-                        'This verifies an earlier link transition without replaying it. After recovery check '
+                        ' For navigation_verification_required use inventory and explicit authorized recovery only. '
+                        'For navigation_recheck_required use plain resume on the same successor. After recovery check '
                         'the actual result, pending work and unsaved input before closing disposable mine tabs.')
                 if self.archive_absent_bindings:
                     cleanup_tool['description'] += (
@@ -2130,12 +2181,16 @@ class Bridge:
             value['cleanupStatus'] = 'reconciliation_required'
             if args.get('action') == 'check':
                 reason = 'Prior task ownership is unresolved; preserve tabs and inspect pendingReconciliationGroups.'
-                if (len(pending_reconciliation) == 1 and self.server_database and
+                if self.task_state.record.get('navigation_attempt'):
+                    value['cleanupStatus'] = 'navigation_recheck_required'
+                    reason = ('A prior claim is pending. Use tabs list and plain workspace_cleanup resume '
+                              'on the same successor to recheck ownership and history. Do not repeat the claim.')
+                elif (len(pending_reconciliation) == 1 and self.server_database and
                         self.task_state.navigation_candidate(pages, final_info['groups'], final_info.get('targets'),
                             self.endpoint_browser, pending_reconciliation[0]['groupId'], preview_session=self.tool_session)):
                     value['cleanupStatus'] = 'navigation_verification_required'
-                    reason = ('The original physical tabs remain and one address changed. Use tabs action=list '
-                              'then plain workspace_cleanup resume with its receipt to verify the prior link. '
+                    reason = ('One address changed. No automatic claim from timing. Use inventory then resume with '
+                              'explicit authorized recovery for this exact group, target IDs and URLs. '
                               'Do not repeat the action or ask the user to close tabs. Check pending work separately.')
                     value['pendingReconciliationGroups'] = [dict(pending_reconciliation[0], reason=reason)]
                 if args.get('stop_hook_active') is True:
