@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "server_sha256": "480477b963f1c227796e4dc2fde355f61067741ef4e94510184390a52fdc88a0",
+  "server_sha256": "86a85a637266ab1183c843b938df0e3831fb5f1d197bb283d727d891d737018a",
   "initialize": {
     "protocolVersion": "2025-06-18",
     "capabilities": {

@@ -8,7 +8,7 @@
   "session_idle_ms": 86400000,
   "server_override": {
     "version": "0.0.65",
-    "sha256": "480477b963f1c227796e4dc2fde355f61067741ef4e94510184390a52fdc88a0",
+    "sha256": "86a85a637266ab1183c843b938df0e3831fb5f1d197bb283d727d891d737018a",
     "source_commit": "c83de8f0947b2e45074c7f71b9899365b433d421"
   },
   "upstream_repository": "https://github.com/browseros-ai/BrowserOS.git",
@@ -24,6 +24,7 @@
     "neo-work-items-0.0.65.patch": "95b1f66e659760517477822e97e8e688229896d19ec9bc37933f3cc36b6d47f2",
     "neo-restoration-continuity-0.0.65.patch": "50d04c2bb693c248d8c85da448da30589b336d85c64feff369c2401d649dbf7f",
     "neo-inventory-deadlock-0.0.65.patch": "8f9b16692c63426f2b8fed834b84709ea075a46c9d2b5bb5f7c6140d2efe1073",
-    "neo-navigation-admission-0.0.65.patch": "7d08e7872c4f4a089ddd64b6b57229eddba38ebca6a61fda8c3359d096f74a74"
+    "neo-navigation-admission-0.0.65.patch": "7d08e7872c4f4a089ddd64b6b57229eddba38ebca6a61fda8c3359d096f74a74",
+    "neo-editor-readback-0.0.65.patch": "96de715248ced6ff23f8b7a4c6d6fd8c6ca8926adcd08f01a88a6405aac7c6ee"
   }
 }

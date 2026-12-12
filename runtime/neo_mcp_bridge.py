@@ -1623,6 +1623,8 @@ class Bridge:
         method = message.get("method")
         sent = False
         delivered_page_inventory = False
+        phase = 'local'
+        inventory_only = False
         try:
             if method == 'tools/call':
                 p = message.get('params') or {}
@@ -1670,6 +1672,10 @@ class Bridge:
                     properties['inventory_receipt'] = copy.deepcopy(INVENTORY_PROPERTY)
                     if name == 'read':
                         properties['requireContent'] = copy.deepcopy(READ_CONTENT_PROPERTY)
+                    if name == 'name_session':
+                        tool['description'] = ('After a reset, first call tabs action=list and pass its '
+                            'inventory_receipt even when naming a session. Use a distinct plain-text name. '
+                            + tool.get('description', ''))
                     if name == 'pdf':
                         tool['description'] += (' PDF success covers only this page. Before continuing on a '
                                                 'different page, verify that page’s expected content separately.')
@@ -1808,7 +1814,7 @@ class Bridge:
                             raise InventoryReceiptRequired('Post-reset request requires inventory_receipt from this connection\'s tabs action=list. Select current page IDs/session and issue a fresh request; old requests are not replayed')
                         if requires_receipt and supplied_session is not None and supplied_session != self.tool_session:
                             if not inventory_only:
-                                raise UpstreamError('Retired session hint cannot address current pages. Select current page IDs/session from tabs action=list and issue a fresh request')
+                                raise InventoryReceiptRequired('Retired session hint cannot address current pages. Select current page IDs/session from tabs action=list and issue a fresh request')
                             # Inventories may refresh a known session but a caller
                             # cannot bind one by combining a list with an old hint.
                             args.pop('session', None)
@@ -1835,16 +1841,19 @@ class Bridge:
                             raise UpstreamError('Bind the actual task UUID with workspace_cleanup begin before browser work')
                         if self.task_state:
                             self.task_state.mark_execution(self.execution_id)
+                        phase = 'readiness'
                         await self.ensure_ready()
                         # Inventory observes conflicts without claiming groups or
                         # replacing the saved task's previous physical bindings.
                         if not observation_only:
+                            phase = 'reconciliation'
                             before = await self.prepare_task()
                             if self.task_state:
                                 neo_work_items.guard_ordinary_write(self.task_state.record, params.get('name'), args, before or {},
                                     native_script_guard=neo_work_items.native_available(self.catalog))
                             if self.task_state and self.task_state.parked_groups(self.task_state.record):
                                 raise UpstreamError('A legacy parked binding must return to recovery before browser mutations')
+                        phase = 'local'
                         request, headers = self.tool_request(message)
                         if self.task_state and not observation_only:
                             # Advance durable state before a mutation-capable
@@ -1853,7 +1862,6 @@ class Bridge:
                             prior_passive = self.task_state.passive_pages(self.task_state.record)
                             dispatch_session = self.tool_session
                             self.task_state._write_record(passive_pages=None)
-                        sent = True
                         existing_outputs, baseline_error = None, None
                         if self.task_state:
                             try:
@@ -1861,6 +1869,8 @@ class Bridge:
                             except Exception as error:
                                 baseline_error = error
                         dispatched_ns = time.time_ns()
+                        sent = True
+                        phase = 'dispatch'
                         try:
                             result = await self.post(request, headers=headers,
                                 timeout=INVENTORY_READ_SECONDS if inventory_only else None)
@@ -1954,13 +1964,26 @@ class Bridge:
                 guidance = ("Request was dispatched and will NOT be replayed. Inspect the actual page/saved result before retrying any action."
                             if sent else "Tool request was NOT dispatched. Fix runtime readiness before invoking the tool again.")
                 result = {"isError": True}
+                if isinstance(error, httpx.TimeoutException):
+                    diagnostic = {'phase': phase, 'code': status, 'replayed': False}
+                    if sent and inventory_only:
+                        guidance = ('Inventory response timed out. Make a fresh tabs action=list request '
+                                    'and use only its current session, inventory_receipt and IDs.')
+                    elif not sent:
+                        diagnostic['requestedActionExecuted'] = False
+                        guidance = (f'Tool request was NOT dispatched ({phase} timeout). Call tabs action=list '
+                                    'and inspect current ownership before issuing a fresh request. '
+                                    'Reconciliation may be pending; do not repeat a claim or submission.')
+                    result['structuredContent'] = diagnostic
                 if isinstance(error, PriorTaskConflict) and not sent:
                     result["structuredContent"] = error.diagnostics()
                     guidance = ("NEO_PRIOR_TASK_CONFLICT: The browser answered. The requested action was not dispatched. "
                                 "Preserve the prior binding and live tabs. Reconnecting does not transfer ownership.")
                 if isinstance(error, InventoryReceiptRequired) and not sent:
                     status = "NEO_INVENTORY_RECEIPT_REQUIRED"
-                    guidance = 'Tool request was NOT dispatched. Use the receipt and current identifiers from your latest tabs list.'
+                    guidance = ('Tool request was NOT dispatched. Call tabs action=list without an old session. '
+                                'Pass the returned inventory_receipt, current session and IDs on a fresh request. '
+                                'Never repeat an unverified action.')
                     result["structuredContent"] = {"code": status, "requestedActionExecuted": False}
                 result["content"] = [{"type": "text", "text": f"{status}: {guidance} {detail}"}]
                 self.emit({"jsonrpc": "2.0", "id": message["id"], "result": result})

@@ -16,6 +16,46 @@ import httpx
 import psutil
 
 
+def verify_multiline_editor(client, page, url):
+    """Use only the private loopback fixture after its saved draft was verified."""
+    for alter in (False, True):
+        if client.page(url) != page:
+            raise RuntimeError("Fixture changed before editor test")
+        setup = """const el=document.createElement('div');
+            el.id='plain-editor'; el.contentEditable=true;
+            el.setAttribute('role','textbox'); el.setAttribute('aria-label','Plain editor');
+            el.className='ProseMirror'; el.style='min-height:100px;white-space:pre-wrap';
+            document.body.prepend(el); el.dataset.edits='0';
+            el.onbeforeinput=e=>{
+              if(e.inputType!=='insertText'||!e.data)return;
+              e.preventDefault(); el.dataset.edits=String(Number(el.dataset.edits)+1);
+              el.replaceChildren(...e.data.split('\\n').map(line=>{
+                const p=document.createElement('p');p.textContent=line+(ALTER?'x':'');return p;}));
+            };return true;"""
+        client.tool("evaluate", page=page, code=setup.replace("ALTER", json.dumps(alter)), **client.page_args)
+        snap = client.tool("snapshot", page=page, **client.page_args)
+        m = re.search(r'textbox "Plain editor"[^\n]*?ref=(e\d+)', snap['content'][0]['text'])
+        if not m:
+            raise RuntimeError("Fixture textbox unavailable")
+        try:
+            client.tool("act", kind="fill", fields=[{"ref":m[1], "value":"one  two\nthree\nfour"}],
+                        page=page, **client.page_args)
+        except RuntimeError as error:
+            if not alter or "did not retain the requested value" not in str(error):
+                raise
+        else:
+            if alter:
+                raise RuntimeError("Altered editor content was accepted")
+        verify = """const el=document.getElementById('plain-editor');
+            const lines=Array.from(el.children,p=>p.textContent);
+            const want=['one  two','three','four'].map(t=>t+(ALTER?'x':''));
+            const ok=JSON.stringify(lines)===JSON.stringify(want)&&el.dataset.edits==='1';
+            el.remove();return ok?'single-edit-verified':'failed';"""
+        reply = client.tool("evaluate", page=page, code=verify.replace("ALTER", json.dumps(alter)), **client.page_args)
+        if "single-edit-verified" not in reply["content"][0]["text"]:
+            raise RuntimeError("Expected exactly one native edit")
+
+
 class Client:
     def __init__(self, runtime, env, client):
         self.runtime, self.env, self.client = runtime, env, client
@@ -124,7 +164,7 @@ def exercise(runtime, plan, client_kind, fixture_root, env):
 
     def stop():
         status = json.loads(command([sys.executable, "-B", "-X", "utf8",
-                                     "stop-neo.py", "--confirmed-safe"], 48))
+                                     "stop-neo.py", "--confirmed-safe"], 130))
         if not status["browserClosed"] or status["browserExitCode"] or status["serverExitCode"] or listeners():
             raise RuntimeError(f"Isolated browser did not stop cleanly: {status}")
         return status
@@ -228,6 +268,8 @@ def exercise(runtime, plan, client_kind, fixture_root, env):
                 if ("neo-saved-draft" not in client.run(page, read_draft)
                     or response.json()["title"] != http.get(draft_url).json()["title"]):
                     raise RuntimeError("Saved draft did not reopen after browser restart")
+                verify_multiline_editor(client, page, url)
+                evidence.update(plainParagraphsVerified=True, alteredInputRejected=True)
                 client.tool("tabs", action="close", page=page, **client.page_args)
                 if client.page(url) is not None or any(
                     item["id"] == restored for item in http.get(f"http://127.0.0.1:{plan['cdp_port']}/json/list").json()

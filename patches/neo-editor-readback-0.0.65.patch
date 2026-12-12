@@ -1,0 +1,28 @@
+--- a/crates/browseros-core/src/input/geometry.rs
++++ b/crates/browseros-core/src/input/geometry.rs
+@@ -279,5 +279,24 @@
+     if (!this.isContentEditable) return null;
+     if (this.childNodes.length === 1 && this.firstChild.nodeName === 'BR') return '';
+-    return this.innerText;
++    // A plain ProseMirror paragraph represents one line. Chromium's
++    // rendered innerText inserts a second LF between adjacent paragraphs.
++    // Only accept that exact presentation difference on visible, leaf
++    // paragraphs. Never collapse arbitrary whitespace or retry the edit.
++    const rendered = this.innerText;
++    if (this.classList.contains('ProseMirror') && this.childNodes.length > 1) {
++        const lines = [];
++        for (const p of this.childNodes) {
++            if (p.nodeName !== 'P' || p.attributes.length || p.childNodes.length !== 1 ||
++                p.firstChild.nodeType !== Node.TEXT_NODE || !p.isContentEditable ||
++                p.getClientRects().length === 0 || getComputedStyle(p).visibility !== 'visible') {
++                return rendered;
++            }
++            const text = p.firstChild.data;
++            if (!text || /[\r\n]/.test(text) || p.innerText !== text) return rendered;
++            lines.push(text);
++        }
++        if (rendered === lines.join('\n\n')) return lines.join('\n');
++    }
++    return rendered;
+ }
+ "#;

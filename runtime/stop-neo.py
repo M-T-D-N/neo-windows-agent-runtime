@@ -222,6 +222,27 @@ def _stop_under_boundary(plan):
         return _stop_with_launcher_excluded(plan)
 
 
+def _request_drain(http, backend, wait_server):
+    # A successful shutdown can race the final HTTP response. Never send
+    # a second shutdown to the possibly reused port. The caller still checks
+    # browser identity, durable session closure and released tab claims.
+    try:
+        response = http.post(backend + '/system/shutdown', json={})
+        response.raise_for_status()
+        if response.json().get('status') != 'ok':
+            raise RuntimeError('Server did not acknowledge shutdown')
+        acknowledgement = 'ok'
+    except (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError) as error:
+        acknowledgement = type(error).__name__
+    try:
+        server_exit = wait_server(15)
+    except TimeoutError as error:
+        raise RuntimeError(f'Server did not finish draining ({acknowledgement}); keeping the browser open') from error
+    if server_exit != 0:
+        raise RuntimeError(f'Server exited with code {server_exit} ({acknowledgement}); keeping the browser open')
+    return server_exit, acknowledgement
+
+
 def _stop_with_launcher_excluded(plan):
     endpoint, browser, server = ownership(plan)
     backend = endpoint.removesuffix('/mcp')
@@ -236,16 +257,7 @@ def _stop_with_launcher_excluded(plan):
         with database(plan) as db:
             active = open_sessions(db)
         process(server)
-        response = http.post(backend + '/system/shutdown', json={})
-        response.raise_for_status()
-        if response.json().get('status') != 'ok':
-            raise RuntimeError('Server did not acknowledge shutdown')
-        try:
-            server_exit = wait_server(15)
-        except TimeoutError as error:
-            raise RuntimeError('Server did not finish draining; keeping the browser open') from error
-        if server_exit != 0:
-            raise RuntimeError(f'Server exited with code {server_exit}; keeping the browser open')
+        server_exit, acknowledgement = _request_drain(http, backend, wait_server)
         if browser_socket(http, cdp, browser) != socket:
             raise RuntimeError('Browser connection changed after server drain')
         with database(plan) as db:
@@ -265,7 +277,7 @@ def _stop_with_launcher_excluded(plan):
         # The socket may disappear as soon as the browser handles Browser.close.
         # Only the original process's exit proves that the requested quit occurred.
         try:
-            browser_exit = wait_browser(10)
+            browser_exit = wait_browser(60)
         except TimeoutError as error:
             raise RuntimeError('Dedicated browser quit was not verified; inspect before retrying') from error
         if browser_exit != 0:
@@ -288,7 +300,7 @@ def _stop_with_launcher_excluded(plan):
         return {'browserClosed': True, 'drainedSessions': len(active),
                 'browserPid': browser['pid'], 'serverPid': server['pid'],
                 'browserExitCode': browser_exit, 'serverExitCode': server_exit,
-                'dispatchStatus': close.returncode, 'restoreEvidenceRecorded': recorded_close}
+                'shutdownResponse': acknowledgement, 'dispatchStatus': close.returncode, 'restoreEvidenceRecorded': recorded_close}
 
 
 if __name__ == '__main__':

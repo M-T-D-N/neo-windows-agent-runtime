@@ -321,6 +321,35 @@ foreach($case in @(@{status='Valid';publisher='Approved Neo Publisher';allow=$tr
 
 
 class RestorableShutdownProofTests(unittest.TestCase):
+    def test_missing_response_waits_exactly_once_for_the_original_handle(self):
+        import runpy
+        from unittest.mock import Mock
+        import httpx
+
+        drain = runpy.run_path(str(Path(__file__).resolve().parents[1] / "stop-neo.py"))["_request_drain"]
+        for exc in (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError):
+            with self.subTest(error=exc.__name__):
+                http, wait = Mock(), Mock(return_value=0)
+                http.post.side_effect = exc('lost')
+                self.assertEqual(drain(http, 'http://localhost', wait), (0, exc.__name__))
+                http.post.assert_called_once()
+                wait.assert_called_once_with(15)
+        for fail in (TimeoutError(), 7, None):
+            http, wait = Mock(), Mock(side_effect=[fail])
+            http.post.side_effect = httpx.ReadError('lost')
+            with self.assertRaisesRegex(RuntimeError, 'keeping the browser open'):
+                drain(http, 'http://localhost', wait)
+            http.post.assert_called_once()
+        http, wait = Mock(), Mock()
+        http.post.return_value.json.return_value = {'status': 'denied'}
+        with self.assertRaisesRegex(RuntimeError, 'acknowledge'):
+            drain(http, 'http://localhost', wait)
+        wait.assert_not_called()
+        http.post.side_effect = httpx.ConnectError('no listener')
+        with self.assertRaises(httpx.ConnectError):
+            drain(http, 'http://localhost', wait)
+        wait.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "win32", "Windows process exit code")
     def test_preopened_handle_reads_zero_and_nonzero_exit_after_child_is_gone(self):
         from contextlib import ExitStack

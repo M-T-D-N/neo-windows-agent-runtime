@@ -1136,6 +1136,36 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(output[-1]['result'].get('isError', False))
         self.assertEqual(requests[-2:], ['ping', 'tabs'])
 
+    async def test_timeout_keeps_dispatch_boundary_and_never_replays(self):
+        from unittest.mock import AsyncMock
+
+        dispatched = []
+        def handler(request):
+            msg = json.loads(request.content)
+            if msg['method'] == 'tools/call':
+                dispatched.append(msg['params']['name'])
+                raise httpx.ReadTimeout('fixture')
+            return response(request)
+
+        bridge, output = await self.make_bridge(handler)
+        bridge.initialize = INIT
+        bridge.prepare_task = AsyncMock(side_effect=httpx.ReadTimeout('inventory'))
+        await bridge.handle(CALL)
+        failure = output[-1]['result']['structuredContent']
+        self.assertEqual(failure['phase'], 'reconciliation')
+        self.assertIs(failure['requestedActionExecuted'], False)
+        self.assertFalse(dispatched)
+        bridge.prepare_task = AsyncMock()
+        await bridge.handle(dict(CALL, id=5))
+        failure = output[-1]['result']['structuredContent']
+        self.assertEqual(failure['phase'], 'dispatch')
+        self.assertEqual(failure['code'], 'OUTCOME_UNKNOWN')
+        self.assertNotIn('requestedActionExecuted', failure)
+        self.assertEqual(dispatched, ['run'])
+        await bridge.handle(dict(CALL, id=6, params={'name': 'tabs', 'arguments': {'action': 'list'}}))
+        self.assertIn('Inventory response timed out', output[-1]['result']['content'][0]['text'])
+        self.assertEqual(dispatched, ['run', 'tabs'])
+
     async def test_replacement_receipt_cannot_authorize_a_retired_session(self):
         import copy
         import tempfile
@@ -1184,6 +1214,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 result = await call(seq, name, session='retired-session', inventory_receipt=receipt, **args)
                 self.assertTrue(result.get('isError'))
                 self.assertIn('Retired session hint', result['content'][0]['text'])
+                self.assertEqual(result['structuredContent']['code'], 'NEO_INVENTORY_RECEIPT_REQUIRED')
+                self.assertFalse(result['structuredContent']['requestedActionExecuted'])
                 self.assertEqual(sent, [])
                 self.assertEqual(bridge.tool_session, 'current-session')
                 self.assertEqual(bridge.task_state.record, bound)
