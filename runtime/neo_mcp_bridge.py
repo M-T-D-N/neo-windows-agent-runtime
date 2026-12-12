@@ -1021,15 +1021,25 @@ class Bridge:
         """Exact designation authorizes the claim. A dispatch timestamp never does."""
         state = self.task_state
         attempt = state.record.get('navigation_attempt')
-        if attempt and (selection is not None or attempt['session'] != self.tool_session):
-            raise UpstreamError('Use plain resume on the recorded successor to verify the pending claim')
-        if not attempt:
+        if attempt and attempt['session'] != self.tool_session:
+            raise UpstreamError('Use the recorded successor to verify the pending claim')
+        reselect = bool(attempt and selection is not None)
+        if reselect and attempt.get('phase') != 'verified_unclaimed':
+            raise UpstreamError('Use plain resume to verify the pending claim first')
+        if not attempt or reselect:
             if not selection or selection.get('prior_group_id') != group_id:
                 raise UpstreamError('A changed destination needs explicit exact group selection')
             selected, _ = state.recovery_group(selection, info['pages'], info['groups'])
             if selected != group_id:
                 raise UpstreamError('Navigation selection must name the exact original group')
-        proven = await self.navigation_recovery(info,group_id,guard,claimed=bool(attempt))
+        # A lost reply may mean either an applied claim or no claim. A plain
+        # resume only observes. Require two consistent native snapshots plus
+        # the original history receipt before permitting a new designation.
+        checking_release = bool(attempt and not reselect and attempt.get('phase') != 'confirmed'
+            and state.navigation_candidate(info['pages'],info['groups'],info.get('targets'),
+                                           self.endpoint_browser,group_id))
+        proven = await self.navigation_recovery(info,group_id,guard,
+            claimed=bool(attempt and not reselect and not checking_release))
         if not proven:
             raise UpstreamError('Unverified navigation or owner; preserve the original binding')
         request, entries = proven
@@ -1038,9 +1048,17 @@ class Bridge:
         receipt = dict(groupId=group_id,session=self.tool_session,priorSession=request['priorSession'],
                        urls=expected,history=digest)
         if attempt:
-            if attempt != dict(receipt,phase=attempt.get('phase')) or attempt.get('phase') not in ('pending','confirmed'):
+            if (attempt != dict(receipt,phase=attempt.get('phase'))
+                    or attempt.get('phase') not in ('pending','confirmed','verified_unclaimed')):
                 raise UpstreamError('Navigation receipt changed; preserve the original binding')
-        else:
+            if checking_release:
+                if attempt['phase'] != 'verified_unclaimed':
+                    updated = dict(state.record,navigation_attempt=dict(receipt,phase='verified_unclaimed'))
+                    state._write_record(updated)
+                    state.record = updated
+                raise UpstreamError('Verified exact group is unclaimed. Only a new explicit authorized recovery '
+                                    'selection may request a claim. No prior request was replayed.')
+        if not attempt or reselect:
             # Seal the selected destination before the RPC, including the lost-response case.
             attempt = dict(receipt,phase='pending')
             updated = dict(state.record,navigation_attempt=attempt)
@@ -2181,7 +2199,11 @@ class Bridge:
             value['cleanupStatus'] = 'reconciliation_required'
             if args.get('action') == 'check':
                 reason = 'Prior task ownership is unresolved; preserve tabs and inspect pendingReconciliationGroups.'
-                if self.task_state.record.get('navigation_attempt'):
+                if (self.task_state.record.get('navigation_attempt') or {}).get('phase') == 'verified_unclaimed':
+                    value['cleanupStatus'] = 'navigation_verification_required'
+                    reason = ('Exact group was unclaimed. Check inventory and use a new explicit authorized '
+                              'recovery selection. If now mine, plain resume only verifies the pending claim.')
+                elif self.task_state.record.get('navigation_attempt'):
                     value['cleanupStatus'] = 'navigation_recheck_required'
                     reason = ('A prior claim is pending. Use tabs list and plain workspace_cleanup resume '
                               'on the same successor to recheck ownership and history. Do not repeat the claim.')

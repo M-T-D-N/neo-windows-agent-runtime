@@ -152,6 +152,43 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.b.task_state.read_record()['pages_session'],'original')
 
+        with self.assertRaisesRegex(UpstreamError,'plain resume'):
+            await self.resume()
+        with self.assertRaisesRegex(UpstreamError,'Verified exact group is unclaimed'):
+            await self.resume(selected=False)
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.b.task_state.read_record()['navigation_attempt']['phase'],'verified_unclaimed')
+        self.assertEqual(self.b.task_state.read_record()['pages_session'],'original')
+        self.claim = True
+        self.assertEqual((await self.resume())['navigationRecoveredGroupId'],'g')
+        self.assertEqual(len(self.calls),2)
+        self.assertNotIn('navigation_attempt',self.b.task_state.read_record())
+
+    async def test_late_claim_after_unclaimed_observations_is_not_repeated(self):
+        self.claim = False
+        with self.assertRaises(UpstreamError):
+            await self.resume()
+        with self.assertRaisesRegex(UpstreamError,'Verified exact group is unclaimed'):
+            await self.resume(selected=False)
+        for p in self.live:
+            p['ownership']='mine'
+        with self.assertRaises(UpstreamError):
+            await self.resume()
+        self.assertEqual((await self.resume(selected=False))['navigationRecoveredGroupId'],'g')
+        self.assertEqual(len(self.calls),1)
+
+    async def test_changed_receipt_after_unclaimed_observations_is_rejected(self):
+        self.claim = False
+        with self.assertRaises(UpstreamError):
+            await self.resume()
+        with self.assertRaisesRegex(UpstreamError,'Verified exact group is unclaimed'):
+            await self.resume(selected=False)
+        self.proof['current']='33333333-3333-4333-8333-333333333333'
+        with self.assertRaisesRegex(UpstreamError,'Navigation receipt changed'):
+            await self.resume()
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.b.task_state.read_record()['pages_session'],'original')
+
     async def test_protected_physical_sibling_and_pending_submit_cannot_be_cleared(self):
         for data in [dict(used_tabs=[dict(targetId='a')]),
                      dict(review_required=[['original','a',self.live[0]['url']]]),
