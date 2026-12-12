@@ -5,6 +5,40 @@ BrowserOS neo. The qualified combination is **BrowserOS neo 0.52.1.1**
 (Chromium 155.0.8318.26) and the protected **Claw Server 0.0.65**.
 Current-PC isolated qualification covers this version pair. Other-PC testing is deferred.
 
+## Repeated observations and reconnection in v0.1.22
+
+1. Call `runtime_status` with no arguments. It reports this stdio client's loaded
+   and on-disk builds and the last 1,024 measured requests. It does not start
+   the browser or check connectivity. Confirm reachability with `tabs` action
+   `list` when browser work is needed. A transport reply is not a successful
+   save. Check the application result and any cleanup block independently.
+2. After a reset, use the latest inventory receipt from this same connection
+   as `inventory_receipt`, or echo its `com.workspace.neo/inventory_receipt`
+   result metadata in the next call's metadata. Never retry a pending submission.
+   Names containing non-ASCII letters get a stable ASCII label. The original
+   display name is returned as metadata and is never an ownership signal.
+3. For repeated reads on existing pages, replace the example IDs and URLs with
+   the current inventory. Reuse the selectors, never a stale page ID or receipt.
+
+```json
+{"pages":[{"page":7,"url":"https://example.org/","selectors":["main h1","li.item"]}]}
+```
+
+Pass the plan to `observe_many` for up to four distinct pages and 32 selectors
+per page. Inspect counts and truncation. Each page returns at most 100 matches
+per selector and 2,048 text characters in total. Editable fields and containers
+holding form controls omit text. Use only non-sensitive selectors. The document
+must remain stable. For readiness use `wait_until` on one page with an optional
+`timeoutMs` of 100 to 10,000. Check `matched` before continuing. After edits
+use `diff` against a prior snapshot. Refresh the snapshot after navigation.
+Reuse a proven bulk read where it already performs well.
+
+Existing pre-v0.1.22 clients need one host reconnect. Later compatible updates
+are checked only on an idle plain tab list, local status, or cleanup begin.
+The manifest detects mixed builds in the trusted installation. It does not
+authenticate a publisher. A changed startup plan, protocol boundary or fixed
+dependency needs a host reconnect. Preserve pending actions and their ledgers.
+
 ## Concurrent page checks and tab listings
 
 Version 0.1.19 removes a lock cycle between page evaluation and tab listing

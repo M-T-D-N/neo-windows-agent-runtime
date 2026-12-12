@@ -286,7 +286,7 @@ async def execute_site(bridge, args, record, items, item, reservation, grant, ow
             or bridge.reset_pending or bridge.reset_requires_inventory):
         raise ValueError('Select fresh current inventory before opening a work item')
     if (bridge.endpoint_epoch or record.get('retirement_id') or record.get('browser_reset_id')) and (
-            not bridge.inventory_receipt or args.get('inventory_receipt') != bridge.inventory_receipt):
+            not bridge.receipt_matches(bridge.inventory_receipt, args.get('inventory_receipt'))):
         raise ValueError('Echo the latest inventory receipt from this connection')
     if action == 'open' and item is not None:
         if set(item['origins']) != set(args['origins']):

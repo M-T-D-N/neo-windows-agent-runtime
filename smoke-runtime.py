@@ -119,7 +119,7 @@ class Client:
                     raise RuntimeError(str(reply))
                 return reply["result"]
 
-    def tool(self, name, **args):
+    def tool(self, name, /, **args):
         return self.call("tools/call", name=name, arguments=args)
 
     def page(self, url):
@@ -141,6 +141,66 @@ class Client:
     def cleanup(self, action, **args):
         reply = self.tool("workspace_cleanup", action=action, task_id=self.task_id, **args)
         return reply.get("structuredContent") or json.loads(reply["content"][0]["text"])
+
+
+def verify_observations(client,page,url):
+    import time
+    status = client.tool("runtime_status")["structuredContent"]
+    if status['reloadRequired'] or status['browserProbed']:
+        raise RuntimeError("Unexpected bridge generation or startup")
+    client.tool('name_session',name='브라우저 시험',**client.page_args)
+    job = dict(page=page,url=url,selectors=['#title'])
+    def value(name,**args):
+        reply = client.tool(name,**args,**client.page_args)
+        data = reply.get("structuredContent") or {}
+        if data.get('ok') is not True:
+            raise RuntimeError("Observation did not complete: "+str(reply)[:700])
+        return data["value"]
+    if not value('wait_until',pages=[job],timeoutMs=2000)['matched']:
+        raise RuntimeError("Missing fixture field")
+    if value('wait_until',pages=[dict(job,selectors=['#not-present'])],timeoutMs=150)['matched']:
+        raise RuntimeError("A timeout was treated as a match")
+    client.run(page, """return (await p.evaluate(()=>{
+        const host=document.createElement('aside');host.id='fixture-rows';
+        for(let i=0;i<100;i++){const row=document.createElement('div');
+        row.className='probe-row';row.innerText='row-'+i;host.appendChild(row);}
+        document.body.appendChild(host);
+        return host.childElementCount;
+    })).value;""")
+    start=time.perf_counter()
+    rows=value('observe_many',pages=[dict(job,selectors=['.probe-row'])])
+    seconds=time.perf_counter()-start
+    expected=['row-'+str(i) for i in range(100)]
+    if rows[0]['result'][0] != dict(count=100,text=expected,truncated=False):
+        raise RuntimeError("Missing, reordered or truncated rows")
+    baseline = {}
+    if os.environ.get('NEO_SMOKE_BENCHMARK') == '1':
+        start=time.perf_counter()
+        one=value('run',code=f"return (await browser.page({page}).evaluate(()=>Array.from(document.querySelectorAll('.probe-row'),x=>x.innerText))).value;")
+        baseline["existingBulkSeconds"]=round(time.perf_counter()-start,4)
+        start=time.perf_counter()
+        serial=[value('run',code=f"return (await browser.page({page}).evaluate(()=>document.querySelectorAll('.probe-row')[{i}].innerText)).value;") for i in range(100)]
+        baseline["serialSeconds"]=round(time.perf_counter()-start,4)
+        if serial!=expected or one!=expected:
+            raise RuntimeError("Benchmark content mismatch")
+    peer_url=url+'#peer'
+    client.tool('tabs',action='new',url=peer_url,**client.page_args)
+    peer=client.page(peer_url)
+    if not peer or peer==page:
+        raise RuntimeError("Missing independent observation page")
+    pair=value('observe_many',pages=[dict(job,selectors=['.probe-row']),
+                                     dict(page=peer,url=peer_url,selectors=['.probe-row'])])
+    if [p['page'] for p in pair]!=[page,peer] or [p['result'][0]['count'] for p in pair]!=[100,0]:
+        raise RuntimeError("Observations crossed physical pages")
+    client.tool('tabs',action='close',page=peer,**client.page_args)
+    if client.page(peer_url) is not None or client.page(url)!=page:
+        raise RuntimeError("Peer cleanup changed primary fixture tab")
+    client.run(page,"return await p.evaluate(()=>{setTimeout(()=>document.querySelector('#fixture-rows').className='ready',1200);return true;});")
+    if not value('wait_until',pages=[dict(job,selectors=['#fixture-rows.ready'])],timeoutMs=4000)['matched']:
+        raise RuntimeError("Late readiness missed")
+    client.run(page,"return await p.evaluate(()=>document.getElementById('fixture-rows').remove());")
+    return dict(observationRows=100, batchSeconds=round(seconds,4), conditionTimeoutVerified=True,
+                loadedBuild=status['loadedBuild'], unicodeLabel=True, independentPages=True, **baseline)
 
 
 def exercise(runtime, plan, client_kind, fixture_root, env):
@@ -220,6 +280,7 @@ def exercise(runtime, plan, client_kind, fixture_root, env):
                     raise RuntimeError("Start the smoke test with a fresh profile.")
                 client.tool("tabs", action="new", url=url, **client.page_args)
                 page = client.page(url)
+                evidence.update(verify_observations(client,page,url))
                 client.run(page, "await p.waitForSelector('#title'); await p.evaluate(()=>{"
                            "const title=document.querySelector('#title'); title.value='neo-saved-draft';"
                            "document.querySelector('#rich').innerText='Synthetic body';"

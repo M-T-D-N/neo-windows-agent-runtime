@@ -3,6 +3,13 @@ name: browseros-neo
 description: Use the configured dedicated BrowserOS neo MCP browser for website work, with task tab reuse, unsaved-content protection and explicit cleanup.
 ---
 
+Use `runtime_status` for local build identity and `tabs` action `list` to prove
+live connectivity. Echo the current connection's inventory receipt after a reset.
+Reuse selectors with current exact page IDs and URLs via `observe_many` on up to
+four independent pages. Use `wait_until` for one page and verify `matched`.
+Refresh the snapshot after navigation and use `diff` for subsequent changes.
+Check any block, unverified result or pending action before continuing.
+
 Set the installed runtime path locally; no machine path or personal permission is
 implied by this public skill. Prefer Neo MCP for browser work within the user's
 authorized account/site/action scope. Service connectors and explicit tool choices

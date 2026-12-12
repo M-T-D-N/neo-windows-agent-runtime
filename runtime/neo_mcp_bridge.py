@@ -73,13 +73,19 @@ NAVIGATION_RESTORE_GUIDANCE = (
     'this status alone.')
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT.parent))
+if str(ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(ROOT.parent))
 from process_environment import build_environment
 from workspace_storage import atomic_write_text
 from neo_cleanup import CleanupPolicy, TOOL as CLEANUP_TOOL, TOOL_NAME as CLEANUP_TOOL_NAME, has_pending_cleanup
 from neo_task_state import TaskState
 from neo_tab_identity import credential_bearing_url, dispatched_link, other_owner, was_normally_closed
 import neo_work_items
+import neo_protocol
+import neo_observation
+import neo_refresh
+BRIDGE_ABI = 1
+LOADED_BUILD = neo_refresh.manifest(ROOT)['build']
 from neo_transport import BrowserRecordStale, OwnedEndpointTransition
 
 
@@ -240,6 +246,8 @@ async def sse_messages(response: httpx.Response):
 
 
 class Bridge:
+    receipt_matches = staticmethod(neo_protocol.receipt_matches)
+
     def __init__(self, endpoint: str, emit: Callable[[dict], None], *, client=None,
                  starter=None, startup_seconds: float = 45, catalog=None, state_root=None, task_id=None,
                  backend_resolver=None, endpoint_guard=None, browser_generation=None, work_item_authorities=None,
@@ -256,7 +264,9 @@ class Bridge:
         self.browser_generation = browser_generation
         self.endpoint_browser = None
         self.endpoint_epoch = 0
-        self.emit = emit
+        self._deliver = emit
+        self.metrics = neo_protocol.Metrics()
+        self._timings = {}
         self.client = client or httpx.AsyncClient(
             trust_env=False, follow_redirects=False,
             timeout=httpx.Timeout(185, connect=2, write=15, pool=10))
@@ -461,7 +471,7 @@ class Bridge:
             'NEO_RECONNECT_INITIALIZED: Task binding and fresh tab inventory are complete. '
             'The original request was NOT dispatched and will NOT be replayed. '
             'Inspect the catalog below, select current page IDs/session, then construct a NEW '
-            f'request with inventory_receipt={receipt}. Do not repeat an unverified save/upload/post.'})
+            f'request. Do not repeat an unverified save/upload/post.\ninventory_receipt: {receipt}\n'})
         return {'jsonrpc': '2.0', 'id': message['id'], 'result': upstream}
 
     async def internal_tool(self, name, arguments, *, observation_session=None):
@@ -1588,6 +1598,31 @@ class Bridge:
                 pass
             await asyncio.sleep(2)
 
+    def emit(self, reply):
+        # Do not transform hook text, structured results, or the original RPC.
+        key = reply.get('id')
+        started = self._timings.pop(key, None) if isinstance(key, (int, str)) else None
+        if started is not None:
+            outcome = neo_protocol.classify(reply.get('result'))
+            self.metrics.observe(outcome, time.monotonic()-started)
+            # Preserve the strict Stop text contract; consumers can inspect the
+            # outcome independently of transport success in MCP metadata.
+            if outcome!='answered' and isinstance(reply.get('result'),dict):
+                data=reply['result']
+                if isinstance(data.get('_meta',{}),dict):
+                    data.setdefault('_meta',{})['com.workspace.neo/outcome']=outcome
+        self._deliver(reply)
+
+    async def _measured(self, invoke, message, *arrival):
+        key = message['id']
+        self._timings[key] = time.monotonic()
+        try:
+            return await invoke(message, *arrival)
+        finally:
+            started = self._timings.pop(key, None)
+            if started is not None:
+                self.metrics.observe('unverified', time.monotonic()-started)
+
     def handle(self, message: dict):
         # Capture at submission, before the coroutine can wait behind another
         # request. A later catalog cannot authorize an already queued old action.
@@ -1596,11 +1631,12 @@ class Bridge:
                 self.endpoint_epoch, record.get('retirement_id'))
         params = message.get('params')
         if (message.get('method') == 'tools/call' and isinstance(params, dict)
-                and params.get('name') == CLEANUP_TOOL_NAME and 'id' in message):
+                and isinstance(message.get('id'), (int, str)) and params.get('name') != neo_protocol.STATUS):
             fields = params.get('arguments')
-            if (isinstance(fields, dict) and fields.get('action') == 'check'
+            if (params.get('name') == CLEANUP_TOOL_NAME and isinstance(fields, dict) and fields.get('action') == 'check'
                     and type(fields.get('stop_hook_active')) is bool):
-                return self._stop_check(*args)
+                return self._measured(self._stop_check, *args)
+            return self._measured(self._handle, *args)
         return self._handle(*args)
 
     def _unverified_stop(self, message, diagnostic):
@@ -1628,6 +1664,30 @@ class Bridge:
         try:
             if method == 'tools/call':
                 p = message.get('params') or {}
+                # Clients that round-trip _meta can carry the delivered receipt
+                # without copying it out of prose. Never infer it from a page ID.
+                meta = p.get('_meta') or {}
+                if isinstance(meta,dict) and INVENTORY_META_KEY in meta:
+                    meta = dict(meta)
+                    supplied = meta.pop(INVENTORY_META_KEY)
+                    fields = dict(p.get('arguments') or {})
+                    if 'inventory_receipt' in fields and fields['inventory_receipt'] != supplied:
+                        raise InventoryReceiptRequired("Conflicting inventory receipts")
+                    fields['inventory_receipt'] = supplied
+                    p = dict(p, arguments=fields, _meta=meta)
+                    message = dict(message, params=p)
+                if p.get('name') == neo_protocol.STATUS:
+                    if p.get('arguments', {}) != {}:
+                        raise ValueError('runtime_status takes no parameters')
+                    disk = (await asyncio.to_thread(neo_refresh.manifest, ROOT))['build']
+                    state = dict(version=neo_protocol.VERSION, loadedBuild=LOADED_BUILD, diskBuild=disk,
+                                 reloadRequired=disk != LOADED_BUILD, browserProbed=False,
+                                 refreshStatus=getattr(getattr(self,'refresh',None),'status','standalone'),
+                                 inventoryRequired=self.reset_requires_inventory,
+                                 metrics=self.metrics.report())
+                    self.emit({'jsonrpc':'2.0','id':message['id'],'result':{
+                        'content':[{'type':'text','text':json.dumps(state)}], 'structuredContent':state}})
+                    return
                 if p.get('name') in DISABLED_HELP_TOOLS:
                     result = {'isError': True,
                               'content': [{'type': 'text', 'text': 'NEO_HUMAN_HELP_DISABLED: '
@@ -1674,7 +1734,7 @@ class Bridge:
                         properties['requireContent'] = copy.deepcopy(READ_CONTENT_PROPERTY)
                     if name == 'name_session':
                         tool['description'] = ('After a reset, first call tabs action=list and pass its '
-                            'inventory_receipt even when naming a session. Use a distinct plain-text name. '
+                            'inventory_receipt even when naming a session. Unicode names use a stable ASCII label. '
                             + tool.get('description', ''))
                     if name == 'pdf':
                         tool['description'] += (' PDF success covers only this page. Before continuing on a '
@@ -1705,6 +1765,9 @@ class Bridge:
                         'Check the service result of an unconfirmed prior action before continuing.')
                 cleanup_tool['inputSchema']['properties']['inventory_receipt'] = copy.deepcopy(INVENTORY_PROPERTY)
                 value['tools'].append(cleanup_tool)
+                value['tools'].append(copy.deepcopy(neo_protocol.STATUS_SCHEMA))
+                if any(t.get('name')=='run' for t in value['tools']):
+                    value['tools'].extend(neo_observation.schemas(INVENTORY_PROPERTY))
                 if neo_work_items.native_available(self.catalog):
                     value['tools'].append(copy.deepcopy(neo_work_items.TOOL))
                 result = {'jsonrpc':'2.0','id':message['id'],'result':value}
@@ -1792,6 +1855,11 @@ class Bridge:
                                 'reclaim','reclaim_expired','reclaim_restored')
                                 or any(k in args for k in ('expected','priorSession','priorGroupId','prior','restoreEntries','expectedTabId','expectedWindowId'))):
                             raise ValueError('Task recovery is internal; use workspace_cleanup begin to reconcile recorded tabs')
+                        if params.get("name") in neo_observation.NAMES:
+                            # Compile only validated data and retain the native run guards,
+                            # including work-item protection and the pre/post inventory.
+                            args = neo_observation.compile_plan(params['name'],args)
+                            params.update(name='run',arguments=args)
                         requested_session = args.get("session")
                         if "session" in args and (not isinstance(requested_session, str) or not requested_session):
                             raise ValueError('session must be a nonempty current browser handle')
@@ -1810,7 +1878,7 @@ class Bridge:
                         if (self.reset_requires_inventory or inventory_pending) and not inventory_only:
                             raise UpstreamError('Fresh caller-visible inventory required after reset: call tabs action=list, select its current page IDs/session, then issue a fresh request. Queued prior requests are not replayed')
                         if (requires_receipt and not inventory_only
-                                and (not self.inventory_receipt or inventory_receipt != self.inventory_receipt)):
+                                and not neo_protocol.receipt_matches(self.inventory_receipt, inventory_receipt)):
                             raise InventoryReceiptRequired('Post-reset request requires inventory_receipt from this connection\'s tabs action=list. Select current page IDs/session and issue a fresh request; old requests are not replayed')
                         if requires_receipt and supplied_session is not None and supplied_session != self.tool_session:
                             if not inventory_only:
@@ -1841,6 +1909,10 @@ class Bridge:
                             raise UpstreamError('Bind the actual task UUID with workspace_cleanup begin before browser work')
                         if self.task_state:
                             self.task_state.mark_execution(self.execution_id)
+                        display_name = None
+                        if params.get('name') == 'name_session':
+                            display_name = args.get('name')
+                            args['name'] = neo_protocol.session_label(display_name)
                         phase = 'readiness'
                         await self.ensure_ready()
                         # Inventory observes conflicts without claiming groups or
@@ -1884,6 +1956,8 @@ class Bridge:
                             self.tool_session = handle
                             self.consume_reset_receipt()
                         upstream = (result or {}).get("result", {})
+                        if display_name and display_name != args.get('name') and not upstream.get('isError'):
+                            upstream.setdefault('_meta',{})['com.workspace.neo/display_name']=display_name
                         apply_result_guidance(params.get('name'), upstream, require_content, args.get('action'))
                         if (inventory_only and params.get('name')=='tabs' and isinstance(result,dict)
                                 and 'result' in result and 'error' not in result and not upstream.get('isError')
@@ -1894,8 +1968,11 @@ class Bridge:
                                 if self.inventory_receipt is None:
                                     self.inventory_receipt = str(uuid.uuid4())
                                 upstream.setdefault('_meta', {})[INVENTORY_META_KEY] = self.inventory_receipt
+                                if isinstance(upstream.get('structuredContent'),dict):
+                                    upstream['structuredContent']['inventory_receipt'] = self.inventory_receipt
                                 upstream.setdefault('content', []).append({'type':'text','text':
-                                    f'inventory_receipt: {self.inventory_receipt}. For new post-reset requests, echo this as inventory_receipt and select current page IDs/session from the inventory above. Do not replay old requests.'})
+                                    'For a new request select current page IDs/session and pass inventory_receipt exactly. '
+                                    f'Do not replay old requests.\ninventory_receipt: {self.inventory_receipt}\n'})
                         if self.task_state:
                             try:
                                 if baseline_error is not None:
@@ -1985,6 +2062,7 @@ class Bridge:
                                 'Pass the returned inventory_receipt, current session and IDs on a fresh request. '
                                 'Never repeat an unverified action.')
                     result["structuredContent"] = {"code": status, "requestedActionExecuted": False}
+                    result.setdefault("_meta", {})["com.workspace.neo/nextRead"] = "tabs.list"
                 result["content"] = [{"type": "text", "text": f"{status}: {guidance} {detail}"}]
                 self.emit({"jsonrpc": "2.0", "id": message["id"], "result": result})
             else:
@@ -2044,7 +2122,7 @@ class Bridge:
             return await self.reconnect_inventory(message)
         recorded_reset = current.get('browser_reset_id') or current.get('retirement_id')
         if (self.endpoint_epoch or recorded_reset) and args.get('action') not in ('begin','outputs','check'):
-            if not self.inventory_receipt or inventory_receipt != self.inventory_receipt:
+            if not neo_protocol.receipt_matches(self.inventory_receipt, inventory_receipt):
                 raise UpstreamError('Post-reset cleanup requires inventory_receipt from this connection\'s tabs action=list; use current page IDs and issue a fresh request')
         if action in observation_actions:
             # Only fixed observations bypass reconciliation.
@@ -2342,6 +2420,7 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
                     endpoint_guard=lambda endpoint: transport_browser_identity(plan, endpoint),
                     state_root=Path(plan['ledger_root']) / 'task-tabs' / args.client, task_id=args.task_id)
     loop = asyncio.get_running_loop()
+    bridge.refresh=neo_refresh.Refresh(ROOT,plan_path,LOADED_BUILD)
     if sys.platform == 'win32' and isinstance(loop, GuardedProactorEventLoop):
         loop.on_wakeup_eof = lambda: record_exit('windows_loop_wakeup_eof')
     pending: set[asyncio.Task] = set()
@@ -2365,6 +2444,8 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
             if message.get("method") in ("initialize", "notifications/initialized"):
                 await bridge.handle(message)
                 continue
+            if bridge.refresh.consider(bridge,message,pending):
+                emit({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})
             task = asyncio.create_task(bridge.handle(message))
             pending.add(task)
             task.add_done_callback(pending.discard)
