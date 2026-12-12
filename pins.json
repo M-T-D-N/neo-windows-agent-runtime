@@ -8,7 +8,7 @@
   "session_idle_ms": 86400000,
   "server_override": {
     "version": "0.0.65",
-    "sha256": "a07c5253d7079d84ea7969e5ebb47f6723f2a5ab2aa5f5b6f628f4364e0f9c95",
+    "sha256": "1eb71f00f2cf26101fdc162476007ac9a669fd8c824b6cc6c38f7a2e7a203826",
     "source_commit": "c83de8f0947b2e45074c7f71b9899365b433d421"
   },
   "upstream_repository": "https://github.com/browseros-ai/BrowserOS.git",
@@ -23,6 +23,7 @@
     "neo-background-restore-settle-0.0.65.patch": "5a57e3d25ad217c0414e53a707d340e431a713e04006dd88297d5251c62147ad",
     "neo-work-items-0.0.65.patch": "95b1f66e659760517477822e97e8e688229896d19ec9bc37933f3cc36b6d47f2",
     "neo-restoration-continuity-0.0.65.patch": "50d04c2bb693c248d8c85da448da30589b336d85c64feff369c2401d649dbf7f",
-    "neo-inventory-deadlock-0.0.65.patch": "8f9b16692c63426f2b8fed834b84709ea075a46c9d2b5bb5f7c6140d2efe1073"
+    "neo-inventory-deadlock-0.0.65.patch": "8f9b16692c63426f2b8fed834b84709ea075a46c9d2b5bb5f7c6140d2efe1073",
+    "neo-navigation-admission-0.0.65.patch": "b957ff9d276c2ee375fc8ef76e5baed59411e98050ab0be4f6aae5216126e3c9"
   }
 }

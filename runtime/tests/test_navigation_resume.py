@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from neo_mcp_bridge import Bridge, UpstreamError
+from neo_mcp_bridge import Bridge, UpstreamError, NavigationRejected
 
 TASK = '00000000-0000-4000-8000-000000000001'
 KEY = '11111111-1111-4111-8111-111111111111'
@@ -65,10 +65,15 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
             if self.claim:
                 for page in self.live:
                     page['ownership']='mine'
-            return {}
+            else:
+                raise NavigationRejected('terminal rejection')
+            return {'content':[{'type':'text','text':'Verified restored navigation entries and closed task ownership'}]}
         b.inventory = listing
         b.internal_tool = rpc
-        b.read_restoration_keys = AsyncMock(return_value={'b':NEW})
+        self.keys = {'a':NEW,'b':NEW}
+        async def read_keys(pages,**kwargs):
+            return {p['targetId']:self.keys[p['targetId']] for p in pages}
+        b.read_restoration_keys = AsyncMock(side_effect=read_keys)
         b.task_state.checkpoint_session(b.tool_session)
 
     async def resume(self, *, selected=True):
@@ -108,7 +113,7 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
         value = await self.resume()
         self.assertEqual(value['navigationRecoveredGroupId'],'g')
         self.assertEqual(self.calls,[dict(action='reclaim_expired',groupId='g',
-            priorSession='original',expected=[dict(targetId=p['targetId'],url=p['url']) for p in self.live])])
+            priorSession='original',restoreEntries={'a':NEW,'b':NEW},expected=[dict(targetId=p['targetId'],url=p['url']) for p in self.live])])
         self.assertEqual(self.b.task_state.read_record()['pages'][1]['url'],self.live[1]['url'])
         await self.resume(selected=False)
         self.assertEqual(len(self.calls),1)
@@ -163,6 +168,40 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.resume())['navigationRecoveredGroupId'],'g')
         self.assertEqual(len(self.calls),2)
         self.assertNotIn('navigation_attempt',self.b.task_state.read_record())
+
+    async def test_unanswered_call_never_reopens_from_unclaimed_snapshots(self):
+        original = self.b.internal_tool
+        async def delayed(name,args,**kwargs):
+            if name=='tabs':
+                self.calls.append(args)
+                raise TimeoutError('still pending')
+            return await original(name,args,**kwargs)
+        self.b.internal_tool = delayed
+        with self.assertRaises(TimeoutError):
+            await self.resume()
+        for selected in [False,False,True]:
+            with self.assertRaises(UpstreamError):
+                await self.resume(selected=selected)
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.b.task_state.read_record()['navigation_attempt']['phase'],'pending')
+        for p in self.live:
+            p['ownership']='mine'
+        self.assertEqual((await self.resume(selected=False))['navigationRecoveredGroupId'],'g')
+        self.assertEqual(len(self.calls),1)
+
+    async def test_key_switch_between_observation_and_native_commit(self):
+        original = self.b.internal_tool
+        async def switched(name,args,**kwargs):
+            if name=='tabs':
+                self.assertEqual(args['restoreEntries'],{'a':NEW,'b':NEW})
+                self.assertNotEqual(args['restoreEntries']['b'],KEY)
+                raise NavigationRejected('native history entry changed')
+            return await original(name,args,**kwargs)
+        self.b.internal_tool=switched
+        with self.assertRaises(NavigationRejected):
+            await self.resume()
+        self.assertTrue(all(p['ownership']=='user' for p in self.live))
+        self.assertEqual(self.b.task_state.read_record()['navigation_attempt']['phase'],'rejected')
 
     async def test_late_claim_after_unclaimed_observations_is_not_repeated(self):
         self.claim = False
@@ -270,7 +309,7 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.read_record()['used_tabs'][0]['targetId'],'b')
 
     async def test_changed_document_after_native_response_keeps_original_receipt(self):
-        self.b.read_restoration_keys.return_value = {'b':KEY}
+        self.keys['b']=KEY
         with self.assertRaisesRegex(UpstreamError, 'navigation or URL uniqueness changed'):
             await self.resume()
         self.assertEqual(len(self.calls),1)
@@ -288,7 +327,7 @@ class NavigationResumeTests(unittest.IsolatedAsyncioTestCase):
             await b.prepare_task()
         with self.assertRaises(UpstreamError):
             await self.resume(selected=False)
-        b.read_restoration_keys.return_value = {'b':NEW}
+        self.keys['b']=NEW
         self.proof['current'] = KEY
         with self.assertRaises(UpstreamError):
             await self.resume(selected=False)

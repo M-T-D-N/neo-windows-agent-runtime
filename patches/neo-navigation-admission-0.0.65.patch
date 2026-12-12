@@ -1,0 +1,46 @@
+--- a/apps/claw-server-rust/src/api/mcp/effects/expired_recovery.rs
++++ b/apps/claw-server-rust/src/api/mcp/effects/expired_recovery.rs
+@@ -334,7 +334,9 @@
+         }
+         let restore_entries = request.restore_entries;
+         if let Some(entries) = &restore_entries {
+-            if !restored || entries.len() != expected.len()
++            // Both replacement and surviving physical groups can supply the
++            // complete proof. Validate it inside the ownership transaction.
++            if entries.len() != expected.len()
+                 || !entries.keys().all(|target| expected.contains_key(target))
+                 || !entries.values().all(|entry| uuid::Uuid::parse_str(entry)
+                     .is_ok_and(|id| id.to_string() == *entry))
+@@ -686,6 +688,32 @@
+     const OTHER_ENTRY: &str = "34cea696-ffba-46c9-ae2b-5a00016d4948";
+ 
+     #[tokio::test]
++    async fn expired_same_target_checks_history_at_ownership_commit() -> anyhow::Result<()> {
++        for mode in [1, 2, 3] {
++            let (mut call, browser, page) = fixture(true, true, false).await?;
++            call.state.sessions.ownership().remove_page(&page).await;
++            browser.restore_proof_fixture.store(mode, Ordering::SeqCst);
++            call.raw_args["restoreEntries"] = json!({"writer-target": RESTORE_ENTRY});
++            let result = reclaim_enabled(&call).await;
++            let owner = call.state.sessions.ownership().owner_of_page(&page).await;
++            let rows = call.state.session_tabs.list_open_session_tabs(
++                &[call.session_id.as_str().to_owned()]).await?;
++            if mode == 1 {
++                assert!(!result.is_error, "{result:?}");
++                assert_eq!(result.structured_content.unwrap()["restoreEntriesVerified"], true);
++                assert!(owner.is_some());
++                assert_eq!(rows.len(), 1);
++            } else {
++                assert!(result.is_error, "{result:?}");
++                assert!(format!("{result:?}").contains(if mode == 2 {"entry changed"} else {"duplicated"}));
++                assert!(owner.is_none());
++                assert!(rows.is_empty());
++            }
++        }
++        Ok(())
++    }
++
++    #[tokio::test]
+     async fn auto_restored_entry_and_hidden_urls_are_validated_inside_native_claim() -> anyhow::Result<()> {
+         for failure in [0, 1, 2] {
+             let (mut call, recorder) = restored_fixture("closed", Some("server shutdown"), true, false).await?;

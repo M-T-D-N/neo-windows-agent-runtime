@@ -155,6 +155,10 @@ class ObservationSessionChanged(UpstreamError):
     pass
 
 
+class NavigationRejected(UpstreamError):
+    """A direct terminal rejection from the native ownership transaction."""
+
+
 class PriorTaskConflict(UpstreamError):
     """A live inventory blocked the requested action before dispatch."""
 
@@ -477,6 +481,11 @@ class Bridge:
             self.tool_session = handle
             self.consume_reset_receipt()
         if result.get('isError'):
+            if (name == 'tabs' and arguments.get('action') == 'reclaim_expired'
+                    and arguments.get('restoreEntries') and observation_session
+                    and any(item.get('type') == 'text' and str(item.get('text')).startswith('reclaim_expired: ')
+                            for item in result.get('content', []) if isinstance(item, dict))):
+                raise NavigationRejected('Native ownership claim ended with a rejection; inspect before reselection')
             if name == 'tabs' and arguments.get('action') == 'reclaim_restored' and any(
                     item.get('type') == 'text' and item.get('text') in (
                         'reclaim_expired: No complete normally closed original task proof',
@@ -1007,6 +1016,15 @@ class Bridge:
                 or not await asyncio.to_thread(dispatched_link, self.server_database, before['pages_session'],
                                                original, value.get('started'))):
             return
+        siblings = [dict(targetId=p['targetId'],url=p['url'],pageId=p['pageId'])
+                    for p in info['pages'] if p.get('groupId') == group_id and p['targetId'] != page['targetId']]
+        entries = await self.read_restoration_keys(siblings,unique_addresses=True) if siblings else {}
+        expected_keys = {p['targetId']:p['restoreProof']['historyKey'] for p in before['pages']
+                         if p.get('groupId') == group_id and p['targetId'] != page['targetId']}
+        if {t:sha256(k.encode('ascii')).hexdigest() for t,k in entries.items()} != expected_keys:
+            return
+        entries = dict(entries)
+        entries[page['targetId']] = current
         latest = await self.inventory(observation_session=self.tool_session)
         if (state.read_record() != before or state.navigation_candidate(
                 latest['pages'], latest['groups'], latest.get('targets'), self.endpoint_browser, group_id, claimed=claimed) != candidate):
@@ -1015,7 +1033,7 @@ class Bridge:
                 != state.reconciliation(info['pages'], info['groups'], native_targets=info['targets'])):
             raise UpstreamError('Other task groups changed during navigation verification; preserve all bindings')
         expected = [dict(targetId=p['targetId'],url=p['url']) for p in latest['pages'] if p.get('groupId') == group_id]
-        return dict(groupId=group_id,priorSession=before['pages_session'],expected=expected), {page['targetId']:current}
+        return dict(groupId=group_id,priorSession=before['pages_session'],expected=expected), entries
 
     async def reconcile_link(self, info, group_id, guard, selection):
         """Exact designation authorizes the claim. A dispatch timestamp never does."""
@@ -1033,9 +1051,9 @@ class Bridge:
             if selected != group_id:
                 raise UpstreamError('Navigation selection must name the exact original group')
         # A lost reply may mean either an applied claim or no claim. A plain
-        # resume only observes. Require two consistent native snapshots plus
-        # the original history receipt before permitting a new designation.
-        checking_release = bool(attempt and not reselect and attempt.get('phase') != 'confirmed'
+        # resume only observes. Even repeated unclaimed snapshots do not
+        # prove that an unanswered native request has ended.
+        checking_release = bool(attempt and not reselect and attempt.get('phase') in ('rejected','verified_unclaimed')
             and state.navigation_candidate(info['pages'],info['groups'],info.get('targets'),
                                            self.endpoint_browser,group_id))
         proven = await self.navigation_recovery(info,group_id,guard,
@@ -1049,7 +1067,7 @@ class Bridge:
                        urls=expected,history=digest)
         if attempt:
             if (attempt != dict(receipt,phase=attempt.get('phase'))
-                    or attempt.get('phase') not in ('pending','confirmed','verified_unclaimed')):
+                    or attempt.get('phase') not in ('pending','confirmed','rejected','verified_unclaimed')):
                 raise UpstreamError('Navigation receipt changed; preserve the original binding')
             if checking_release:
                 if attempt['phase'] != 'verified_unclaimed':
@@ -1064,8 +1082,19 @@ class Bridge:
             updated = dict(state.record,navigation_attempt=attempt)
             state._write_record(updated,passive_pages=None)
             state.record = updated
-            await self.internal_tool('tabs',dict(action='reclaim_expired',**request),
-                                     observation_session=self.tool_session)
+            try:
+                result = await self.internal_tool('tabs',dict(action='reclaim_expired',restoreEntries=entries,**request),
+                                                  observation_session=self.tool_session)
+            except NavigationRejected:
+                # Never set this phase for a timeout, cancellation, changed
+                # session, missing acknowledgement or generic transport error.
+                updated = dict(state.record,navigation_attempt=dict(receipt,phase='rejected'))
+                state._write_record(updated)
+                state.record = updated
+                raise
+            if not any(item.get('text')=='Verified restored navigation entries and closed task ownership'
+                       for item in result.get('content',[]) if isinstance(item,dict)):
+                raise UpstreamError('Missing native navigation receipt; recheck without replay')
         live = await self.inventory(observation_session=self.tool_session)
         pair = state.navigation_candidate(live['pages'],live['groups'],live.get('targets'),
                                           self.endpoint_browser,group_id,claimed=True)
@@ -1078,6 +1107,15 @@ class Bridge:
             updated = dict(state.record,navigation_attempt=attempt)
             state._write_record(updated)
             state.record = updated
+        # Force fresh proofs even for siblings with unchanged URLs.
+        for tab in live['pages']:
+            if tab.get('targetId') in digest:
+                tab.pop('restoreProof',None)
+        observed = [dict(targetId=p['targetId'],url=p['url'],pageId=p['pageId'])
+                    for p in live['pages'] if p.get('targetId') in digest]
+        actual = await self.read_restoration_keys(observed,unique_addresses=True)
+        if actual != entries:
+            raise UpstreamError('Restored navigation or URL uniqueness changed after native ownership validation; preserve prior binding')
         await self.attach_restoration_proofs(live, unique_addresses=True)
         verified = {p['targetId']:(p.get('restoreProof') or {}).get('historyKey')
                     for p in live['pages'] if p.get('targetId') in digest}
