@@ -5,6 +5,8 @@ import math
 from hashlib import file_digest, sha256
 from pathlib import Path
 import re
+import sqlite3
+from contextlib import closing
 import time
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
@@ -23,6 +25,32 @@ def credential_bearing_url(value):
 def other_owner(page):
     return (page.get('ownership') not in ('mine', 'user') or
             (page.get('ownership') == 'user' and page.get('ownerAgentId') is not None))
+
+
+def dispatched_link(database, session, page, started):
+    """Corroborate a browser navigation timestamp without reading tool inputs."""
+    if database is None or type(started) is not int or not 0 < started < 2**62:
+        return False
+    try:
+        ensure_no_reparse_components(database)
+        with closing(sqlite3.connect(Path(database).as_uri()+'?mode=ro', uri=True, timeout=.25)) as db:
+            rows = db.execute("""
+                SELECT d.result_meta
+                FROM tool_dispatches d JOIN agent_session_ends e ON e.session_id=d.session_id
+                WHERE d.session_id=? AND d.target_id=? AND d.tab_id=? AND d.url=?
+                  AND d.tool_name IN ('input.click','evaluate')
+                  AND d.created_at BETWEEN ?-10000 AND ?
+                  AND ? <= d.created_at+d.duration_ms+1000
+                  AND e.kind='closed' AND e.reason IN ('server exited','server shutdown')
+                  AND ? <= e.created_at
+                LIMIT 2""", (session, page['targetId'], page['tabId'], page['url'],
+                             started, started, started, started)).fetchall()
+        if len(rows) != 1:
+            return False
+        meta = json.loads(rows[0][0])
+        return isinstance(meta,dict) and meta.get('isError') is False and meta.get('cancelled') is False
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return False
 
 
 def _browser_generation(value):

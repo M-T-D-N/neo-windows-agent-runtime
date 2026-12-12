@@ -78,7 +78,7 @@ from process_environment import build_environment
 from workspace_storage import atomic_write_text
 from neo_cleanup import CleanupPolicy, TOOL as CLEANUP_TOOL, TOOL_NAME as CLEANUP_TOOL_NAME, has_pending_cleanup
 from neo_task_state import TaskState
-from neo_tab_identity import credential_bearing_url, other_owner, was_normally_closed
+from neo_tab_identity import credential_bearing_url, dispatched_link, other_owner, was_normally_closed
 import neo_work_items
 from neo_transport import BrowserRecordStale, OwnedEndpointTransition
 
@@ -239,7 +239,7 @@ class Bridge:
     def __init__(self, endpoint: str, emit: Callable[[dict], None], *, client=None,
                  starter=None, startup_seconds: float = 45, catalog=None, state_root=None, task_id=None,
                  backend_resolver=None, endpoint_guard=None, browser_generation=None, work_item_authorities=None,
-                 archive_absent_bindings=False, restore_evidence_root=None):
+                 archive_absent_bindings=False, restore_evidence_root=None, server_database=None):
         address = urlsplit(endpoint)
         if (address.scheme != "http" or address.hostname != "127.0.0.1"
                 or address.path != "/mcp" or address.username or address.password
@@ -283,6 +283,7 @@ class Bridge:
         self.work_item_authorities = work_item_authorities or {}
         self.archive_absent_bindings = archive_absent_bindings is True
         self.restore_evidence_root = restore_evidence_root
+        self.server_database = server_database
         self.task_prepared = False
         self.execution_id = os.environ.get('WORKSPACE_NEO_EXECUTION_ID')
         if task_id and self.task_state:
@@ -343,6 +344,20 @@ class Bridge:
             previous = self.task_state.record
             record = self.task_state.bind(task_id, refresh_scope=refresh_scope)
             retired = record.get('retirement_id') != prior_retirement
+            # A second stdio client can finish a verified recovery while this
+            # one still holds the old server handle. Adopt only the committed
+            # task session, never an intermediate checkpoint or caller hint.
+            advanced = (previous is not None and previous is not record and not retired
+                        and record.get('session') and record.get('pages_session') == record['session']
+                        and previous.get('pages_session') != record['pages_session']
+                        and self.tool_session != record['session'])
+            if advanced:
+                self.tool_session = record['session']
+                self.endpoint_epoch += 1
+                self.task_prepared = False
+                self.cleanup_reconnected_session = self.tool_session
+                self.reset_requires_inventory = True
+                self.inventory_receipt = self.work_item_inventory_session = None
             reset_changed = was_bound and (record.get('browser_reset_id') != prior_reset or
                 prior_pending is True and record.get('browser_reset_pending') is False)
             if retired or record.get('browser_reset_id') and (not was_bound or record.get('browser_reset_id') != prior_reset):
@@ -371,7 +386,7 @@ class Bridge:
                 self.cleanup_closed_session = self.tool_session
             if not was_bound or reset_changed or retired or previous is not record:
                 self.cleanup.retained = {tuple(k):v for k,v in record.get('retained',[])}
-                new_boundary = not was_bound or reset_changed or retired
+                new_boundary = not was_bound or reset_changed or retired or advanced
                 self.cleanup.review_required = (
                     set(self.cleanup.retained) if new_boundary else
                     {tuple(key) for key in record.get('review_required', [])})
@@ -953,6 +968,55 @@ class Bridge:
                          reason='Verified normal browser close and matching restored navigation history')
         return selection, actual
 
+    async def navigation_recovery(self, info, group_id, guard):
+        """A URL drift is recoverable only through the exact native released-tab check."""
+        state = self.task_state
+        candidate = state.navigation_candidate(info['pages'], info['groups'], info.get('targets'),
+                                               self.endpoint_browser, group_id)
+        if not candidate or not self.server_database or self.tool_session != state.record.get('session'):
+            return
+        guard.require_exclusive(state.browser_operation().path)
+        original, page = candidate
+        before = state.read_record()
+        if before != state.record:
+            raise UpstreamError('Task changed before navigation verification; list tabs again')
+        tab = dict(pageId=page['pageId'], url=page['url'], previous=original['url'])
+        code = 'const tab=' + json.dumps(tab) + '''; const p=browser.page(tab.pageId);
+        const history=await p.cdp("Page.getNavigationHistory","{}");
+        const entry=history.entries[history.currentIndex];
+        if(entry?.url!==tab.url || entry.transitionType!=="link" ||
+            history.entries[history.currentIndex-1]?.url!==tab.previous) return {};
+        const frameId=(await p.cdp("Page.getFrameTree","{}")).frameTree.frame.id;
+        const world=await p.cdp("Page.createIsolatedWorld",JSON.stringify({
+            frameId,worldName:"workspace-neo-restore-observation"}));
+        const response=await p.cdp("Runtime.evaluate",JSON.stringify({
+            contextId:world.executionContextId, returnByValue:true,
+            expression:"({key:navigation.currentEntry.key,url:location.href,started:Math.round(performance.timeOrigin),"+
+                       "prior:navigation.entries()[navigation.currentEntry.index-1]?.key})"}));
+        const v=response.result.value;
+        return v?.url===tab.url ? {current:v.key,previous:v.prior,started:v.started} : {};'''
+        result = await self.internal_tool('run', {'code':code,'timeout':6000}, observation_session=self.tool_session)
+        structured = result.get('structuredContent') or {}
+        value = structured.get('value')
+        if structured.get('ok') is not True or not isinstance(value,dict):
+            return
+        previous, current = value.get('previous'), value.get('current')
+        if (not all(isinstance(k,str) and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',k)
+                    for k in (previous,current)) or previous == current
+                or sha256(previous.encode()).hexdigest() != original['restoreProof']['historyKey']
+                or not await asyncio.to_thread(dispatched_link, self.server_database, before['pages_session'],
+                                               original, value.get('started'))):
+            return
+        latest = await self.inventory(observation_session=self.tool_session)
+        if (state.read_record() != before or state.navigation_candidate(
+                latest['pages'], latest['groups'], latest.get('targets'), self.endpoint_browser, group_id) != candidate):
+            raise UpstreamError('Navigation evidence changed before recovery; preserve the original binding')
+        if (self.task_state.reconciliation(latest['pages'], latest['groups'], native_targets=latest['targets'])
+                != state.reconciliation(info['pages'], info['groups'], native_targets=info['targets'])):
+            raise UpstreamError('Other task groups changed during navigation verification; preserve all bindings')
+        expected = [dict(targetId=p['targetId'],url=p['url']) for p in latest['pages'] if p.get('groupId') == group_id]
+        return dict(groupId=group_id,priorSession=before['pages_session'],expected=expected), {page['targetId']:current}
+
     async def prepare_task(self, *, claim=True, recovery=None, allow_expired=False, auto_guard=None):
         if not self.task_state:
             return
@@ -989,6 +1053,15 @@ class Bridge:
                 else:
                     hint = 'Explicit human designation required for groups with candidates; ' + hint
                 raise UpstreamError(hint + self.restored_binding_details(missing))
+        navigation_group = navigation_entries = None
+        if (len(conflicts) == 1 and not candidates and not missing and recovery is None
+                and auto_guard is not None and claim and allow_expired and 'reclaim_expired' in actions):
+            proven = await self.navigation_recovery(info, conflicts[0]['groupId'], auto_guard)
+            if proven:
+                request, navigation_entries = proven
+                navigation_group = request['groupId']
+                expired[navigation_group] = request
+                candidates, conflicts = [navigation_group], []
         if conflicts:
             raise PriorTaskConflict(conflicts)
         if candidates and not claim:
@@ -1082,12 +1155,19 @@ class Bridge:
                     raise UpstreamError('Restored task recovery remains unverified; preserve prior binding')
                 continue
             if group_id in expired and 'reclaim_expired' in actions:
-                await self.internal_tool('tabs',dict(action='reclaim_expired',**expired[group_id]))
-                info = await self.inventory()
+                observation = {'observation_session':self.tool_session} if navigation_group else {}
+                previous_group = {(p.get('tabId'),p.get('windowId'),p['targetId'])
+                                  for p in info['pages'] if p.get('groupId') == group_id}
+                await self.internal_tool('tabs',dict(action='reclaim_expired',**expired[group_id]), **observation)
+                info = await self.inventory(**observation)
                 expected = {p['targetId']:p['url'] for p in expired[group_id]['expected']}
                 aliases = [p for p in info['pages'] if p.get('targetId') in expected]
                 owned = {p['targetId'] for p in aliases if p.get('ownership') == 'mine'}
-                if (owned != set(expected) or any(other_owner(p)
+                if (navigation_group and (len(aliases) != len(expected) or
+                        {(p.get('tabId'),p.get('windowId'),p['targetId']) for p in aliases} != previous_group)):
+                    raise UpstreamError('Navigation recovery physical membership changed; preserve prior bindings')
+                if (owned != set(expected) or {p.get('targetId') for p in info['pages']
+                        if p.get('groupId') == group_id} != set(expected) or any(other_owner(p)
                         or p.get('groupId') != group_id or p.get('url') != expected[p['targetId']]
                         for p in aliases)):
                     raise UpstreamError('Expired task recovery remains unverified; preserve prior binding')
@@ -1135,7 +1215,7 @@ class Bridge:
                 native_targets=info.get('targets'))
             if remaining or conflicts:
                 raise UpstreamError('Selected group recovery remains unverified; preserve prior bindings')
-        verified_entries = restore_entries or retry_entries
+        verified_entries = restore_entries or retry_entries or navigation_entries
         await self.attach_restoration_proofs(info, unique_addresses=bool(verified_entries))
         if verified_entries:
             verified = {p['targetId']: (p.get('restoreProof') or {}).get('historyKey')
@@ -1147,6 +1227,8 @@ class Bridge:
         self.task_prepared = True
         if restore_entries:
             info['autoRestoredGroupId'] = recovery['group_id']
+        if navigation_group:
+            info['navigationRecoveredGroupId'] = navigation_group
         return info
 
     async def remember_task(self, *, info=None):
@@ -1497,6 +1579,11 @@ class Bridge:
                         properties.pop('prior', None)
                 cleanup_tool = copy.deepcopy(CLEANUP_TOOL)
                 cleanup_tool['description'] = RECONNECT_GUIDANCE + cleanup_tool['description']
+                if self.server_database:
+                    cleanup_tool['description'] += (
+                        ' For navigation_verification_required use a fresh tabs list and plain resume once. '
+                        'This verifies an earlier link transition without replaying it. After recovery check '
+                        'the actual result, pending work and unsaved input before closing disposable mine tabs.')
                 if self.archive_absent_bindings:
                     cleanup_tool['description'] += (
                         ' This installation has standing authorization for metadata-only archival of conclusively absent groups. '
@@ -1864,7 +1951,7 @@ class Bridge:
             if self.reset_requires_inventory:
                 value.update(freshInventoryRequired=True,nextStep='Call tabs action=list; select its current page IDs/session before issuing a fresh page request')
             return {'jsonrpc':'2.0','id':message['id'],'result':{'content':[{'type':'text','text':json.dumps(value)}], 'structuredContent':value}}
-        auto_restored = None
+        auto_restored = navigation_group = None
         if args.get('action') == 'resume':
             if self.task_state:
                 self.task_state.mark_execution(self.execution_id)
@@ -1876,6 +1963,7 @@ class Bridge:
                 return {'jsonrpc':'2.0', 'id':message['id'], 'result':{
                     'structuredContent':prepared, 'content':[{'type':'text','text':json.dumps(prepared)}]}}
             auto_restored = (prepared or {}).get('autoRestoredGroupId')
+            navigation_group = (prepared or {}).get('navigationRecoveredGroupId')
             args = dict(args, action='check')
         if args.get("action") not in ("check", "retain", "release", "use", "defer"):
             raise ValueError("Unsupported cleanup action")
@@ -1897,6 +1985,11 @@ class Bridge:
         if auto_restored:
             value.update(autoRestoredGroupId=auto_restored, priorActionReplayed=False,
                          nextStep='List tabs and reuse the restored group. Check any unconfirmed service result before a new action.')
+        if navigation_group:
+            value.update(navigationRecoveredGroupId=navigation_group, priorActionReplayed=False,
+                         priorOutcomeReadbackRequired=True,
+                         nextStep='List tabs and inspect the current document. Never repeat an uncertain action. '
+                                  'Only close verified disposable mine tabs after checking for unsaved or pending work.')
         if args.get('action') == 'check' and self.task_state:
             parked = self.task_state.parked_groups(self.task_state.record)
             if parked:
@@ -2016,22 +2109,35 @@ class Bridge:
                 if scope_session != self.tool_session:
                     raise ObservationSessionChanged('Session changed while verifying cleanup proofs')
         pages = final_info['pages'] if final_info is not None else physical['pages'] if physical else structured.get('value')
-        value = self.cleanup.review(self.tool_session, pages, args,
+        pending = neo_work_items.pending_items(self.task_state.record) if self.task_state and args.get('action') == 'check' else []
+        review_args = args
+        if (pending_reconciliation or pending) and 'stop_hook_active' in args:
+            # A blocked Stop must not consume approvals for unrelated tabs.
+            review_args = {k:v for k,v in args.items() if k != 'stop_hook_active'}
+        value = self.cleanup.review(self.tool_session, pages, review_args,
             physical_tabs=physical.get('tabs') if physical else None, targets=physical.get('targets') if physical else None)
-        if self.task_state and args.get('action') == 'check':
-            pending = neo_work_items.pending_items(self.task_state.record)
-            if pending:
-                value['pendingWorkItems'] = pending
-                reason = 'Inspect the indicated independent work item. Preserve uncertain results; close disposable issued tabs through workspace_work_item.'
-                if args.get('stop_hook_active') is True:
-                    value['systemMessage'] = reason
-                else:
-                    value.update(decision='block',reason=reason)
+        if pending:
+            value['pendingWorkItems'] = pending
+            reason = 'Inspect the indicated independent work item. Preserve uncertain results; close disposable issued tabs through workspace_work_item.'
+            if args.get('stop_hook_active') is True:
+                value.pop('decision', None)
+                value.pop('reason', None)
+                value['systemMessage'] = reason
+            else:
+                value.update(decision='block',reason=reason)
         if pending_reconciliation:
             value['pendingReconciliationGroups'] = pending_reconciliation
             value['cleanupStatus'] = 'reconciliation_required'
             if args.get('action') == 'check':
                 reason = 'Prior task ownership is unresolved; preserve tabs and inspect pendingReconciliationGroups.'
+                if (len(pending_reconciliation) == 1 and self.server_database and
+                        self.task_state.navigation_candidate(pages, final_info['groups'], final_info.get('targets'),
+                            self.endpoint_browser, pending_reconciliation[0]['groupId'], preview_session=self.tool_session)):
+                    value['cleanupStatus'] = 'navigation_verification_required'
+                    reason = ('The original physical tabs remain and one address changed. Use tabs action=list '
+                              'then plain workspace_cleanup resume with its receipt to verify the prior link. '
+                              'Do not repeat the action or ask the user to close tabs. Check pending work separately.')
+                    value['pendingReconciliationGroups'] = [dict(pending_reconciliation[0], reason=reason)]
                 if args.get('stop_hook_active') is True:
                     value.pop('decision', None)
                     value.pop('reason', None)
@@ -2093,6 +2199,7 @@ async def main(plan_path=ROOT / "runtime-plan.json"):
     bridge = Bridge(plan["mcp_endpoint"], emit, startup_seconds=55, catalog=catalog,
                     work_item_authorities=plan.get('work_item_authorities'),
                     restore_evidence_root=plan['ledger_root'],
+                    server_database=Path(plan['server_state_root'])/'browserclaw.sqlite' if plan.get('server_state_root') else None,
                     archive_absent_bindings=plan.get('archive_absent_bindings'),
                     endpoint_guard=lambda endpoint: transport_browser_identity(plan, endpoint),
                     state_root=Path(plan['ledger_root']) / 'task-tabs' / args.client, task_id=args.task_id)

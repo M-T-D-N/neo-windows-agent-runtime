@@ -7,6 +7,7 @@ import time
 import uuid
 from collections import Counter
 from pathlib import Path
+from urllib.parse import urlsplit
 from workspace_storage import atomic_write_json, ensure_no_reparse_components
 from workspace_storage.atomic import _file_lock
 from neo_tab_identity import credential_bearing_url, other_owner
@@ -656,6 +657,66 @@ class TaskState:
         return dict(groupId=group_id, priorGroupId=recovery['prior_group_id'], priorSession=handles[0],
             prior=[{k:p[k] for k in ('tabId','targetId','url')} for p in old],
             expected=[dict(targetId=t,url=u) for t,u in sorted(expected.items())])
+
+    def navigation_candidate(self, pages, groups, targets, generation, group_id, *, preview_session=None):
+        """Identify a single changed link, never grant authority from the URL."""
+        record = self.record
+        prior = record.get('pages_session')
+        if (not group_id or not prior or prior == (preview_session or record.get('session'))
+                or record.get('restore_attempt') or not isinstance(generation, tuple)
+                or not isinstance(targets, list) or self.parked_groups(record)):
+            return
+        old = [p for p in record['pages'] if p.get('groupId') == group_id]
+        saved = {p['targetId']: p for p in old}
+        if (not old or len(saved) != len(old) or not saved.keys() <= set(targets)
+                or any(item.get('state') != 'closed' and (not item.get('binding')
+                       or item['binding'].get('targetId') in saved)
+                       for item in record.get('work_items', {}).values())
+                or any(p['targetId'] in saved for p in record.get('used_tabs', []))
+                or any(key[1] in saved for key, _ in record.get('retained', []))
+                or any(key[1] in saved for key in record.get('review_required', []))):
+            return
+        prior_rows = [p for p in record.get('prior_bindings', [])
+                      if p.get('groupId') == group_id or p.get('targetId') in saved]
+        # Stop is read-only. The first check may precede resume's checkpoint.
+        if not (preview_session and prior == record.get('session') and not prior_rows):
+            if (len(prior_rows) != len(old) or {p['targetId'] for p in prior_rows} != saved.keys()
+                    or any(p != dict(saved[p['targetId']], session=prior) for p in prior_rows)):
+                return
+        group = [g for g in groups if g.get('id',g.get('groupId')) == group_id]
+        tabs = {p.get('tabId') for p in old}
+        if (len(group) != 1 or len(tabs) != len(old) or any(type(i) is not int for i in tabs)
+                or type(group[0].get('windowId')) is not int
+                or not isinstance(group[0].get('tabIds'), list)
+                or any(type(i) is not int for i in group[0]['tabIds'])
+                or set(group[0]['tabIds']) != tabs
+                or len(group[0]['tabIds']) != len(tabs)):
+            return
+        live = [p for p in pages if p.get('groupId') == group_id or p.get('targetId') in saved
+                or p.get('tabId') in tabs]
+        if len(live) != len(old) or {p.get('targetId') for p in live} != saved.keys():
+            return
+        changed = []
+        for page in live:
+            original = saved[page['targetId']]
+            proof = original.get('restoreProof') or {}
+            if (page.get('ownership') != 'user' or page.get('ownerAgentId') is not None
+                    or type(page.get('pageId')) is not int or type(page.get('tabId')) is not int
+                    or page.get('windowId') != group[0]['windowId']
+                    or any(page.get(k) != original.get(k) for k in ('groupId','windowId','tabId'))
+                    or not isinstance(proof,dict) or proof.get('browser') != list(generation)
+                    or not proof.get('historyKey')):
+                return
+            if page.get('url') != original['url']:
+                src, dst = urlsplit(original['url']), urlsplit(page.get('url') or '')
+                if (not src.hostname or src.scheme not in ('https','http')
+                        or (src.scheme,src.netloc) != (dst.scheme,dst.netloc)
+                        or any(credential_bearing_url(p['url']) for p in (page,original))):
+                    return
+                changed.append((original,page))
+        if (len(changed) == 1 and
+                sum(p.get('url') == changed[0][1]['url'] for p in pages) == 1):
+            return changed[0]
 
     def expired_recovery(self, pages, groups):
         """Supply exact local task provenance, never infer server-side expiry.
