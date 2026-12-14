@@ -1,0 +1,381 @@
+--- a/crates/browseros-core/src/native_window.rs
++++ b/crates/browseros-core/src/native_window.rs
+@@ -67,9 +67,19 @@
+     pid
+ }
+ fn behind(window: Hwnd, foreground: Hwnd) -> bool {
++    below_in_order(window, foreground, |hwnd| unsafe { GetWindow(hwnd, 2) })
++}
++
++fn below_in_order(window: Hwnd, foreground: Hwnd, next: impl Fn(Hwnd) -> Hwnd) -> bool {
++    // Include hidden top-level windows. A busy desktop can put HWND_BOTTOM
++    // more than 512 positions away. Never accept cycles or incomplete walks.
++    let mut seen = std::collections::HashSet::new();
+     let mut cursor = foreground;
+-    for _ in 0..512 {
+-        cursor = unsafe { GetWindow(cursor, 2) };
++    for _ in 0..4096 {
++        if cursor.is_null() || !seen.insert(cursor) || cursor == window {
++            return false;
++        }
++        cursor = next(cursor);
+         if cursor.is_null() {
+             return false;
+         }
+@@ -145,7 +155,28 @@
+     Ok(())
+ }
+ 
+-pub(crate) fn restore(ticket: WindowTicket) -> Result<(), String> {
++pub(crate) struct RestoredWindow {
++    ticket: WindowTicket,
++    foreground: usize,
++}
++
++impl RestoredWindow {
++    pub(crate) fn confirm(&self) -> Result<(), String> {
++        validate(&self.ticket)?;
++        let window = self.ticket.window as Hwnd;
++        let foreground = self.foreground as Hwnd;
++        if unsafe {
++            GetForegroundWindow() != foreground || IsWindow(foreground) == 0
++                || IsIconic(window) != 0 || IsWindowVisible(window) == 0
++                || GetWindowLongPtrW(window, -20) & 8 != 0
++        } || !behind(window, foreground) || unsafe { GetForegroundWindow() != foreground } {
++            return Err("Window, foreground or stacking changed during CDP confirmation; action not dispatched".into());
++        }
++        Ok(())
++    }
++}
++
++pub(crate) fn restore(ticket: WindowTicket) -> Result<RestoredWindow, String> {
+     validate(&ticket)?;
+     let window = ticket.window as Hwnd;
+     let pid = ticket.pid;
+@@ -165,14 +196,18 @@
+     // Queue a non-activating placement at HWND_BOTTOM before show. This never
+     // uses another app's HWND as an insertion target (including fullscreen games).
+     place_at_bottom(window).map_err(|error| format!("Background placement failed; no show dispatched: {error}"))?;
+-    for _ in 0..50 {
++    let placement_deadline = Instant::now() + Duration::from_millis(500);
++    loop {
++        if unsafe { GetForegroundWindow() != foreground } || owner(window) != pid || !live(process) {
++            return Err("Foreground or identity changed during background placement; no show dispatched".into());
++        }
+         if behind(window, foreground) {
+             break;
+         }
++        if Instant::now() >= placement_deadline {
++            return Err("Background Z-order not confirmed before deadline; no show dispatched".into());
++        }
+         thread::sleep(Duration::from_millis(10));
+-    }
+-    if !behind(window, foreground) {
+-        return Err("Background Z-order not confirmed; no show dispatched".into());
+     }
+     if unsafe { GetForegroundWindow() } != foreground {
+         return Err("Foreground changed during background placement; no show dispatched".into());
+@@ -181,6 +216,11 @@
+         return Err("Window/process changed during placement; no show dispatched".into());
+     }
+     validate(&ticket)?;
++    if unsafe { GetForegroundWindow() != foreground || GetWindowLongPtrW(window, -20) & 8 != 0 }
++        || !behind(window, foreground)
++    {
++        return Err("Background order changed before restore; no show dispatched".into());
++    }
+     if unsafe { ShowWindowAsync(window, 4) } == 0 {
+         return Err("Non-activating restore failed".into());
+     }
+@@ -201,7 +241,7 @@
+         if visible && !iconic && in_background {
+             validate(&ticket)?;
+             if unsafe { GetForegroundWindow() == foreground } && behind(window, foreground) {
+-                return Ok(());
++                return Ok(RestoredWindow { ticket, foreground: foreground as usize });
+             }
+         }
+         if visible && !iconic && !in_background && !corrected_stacking {
+@@ -226,6 +266,16 @@
+ #[cfg(test)]
+ mod live_tests {
+     use super::*;
++    #[test]
++    fn deep_z_order_requires_positive_evidence() {
++        let start = 1usize as Hwnd;
++        let window = 620usize as Hwnd;
++        assert!(below_in_order(window, start, |p| (p as usize + 1) as Hwnd));
++        assert!(!below_in_order(window, start, |_| start));
++        assert!(!below_in_order(window, start, |_| std::ptr::null_mut()));
++        assert!(!below_in_order(start, start, |_| window));
++    }
++
+     #[repr(C)]
+     struct WindowClass {
+         style: u32,
+@@ -333,6 +383,44 @@
+             }
+         }
+     }
++    #[test]
++    #[ignore = "Needs an interactive desktop. Uses only an offscreen synthetic HWND."]
++    fn offscreen_restore_rechecks_identity_and_foreground() {
++        let mut windows = HiddenWindows::new();
++        let hwnd = windows.add();
++        let foreground = unsafe { GetForegroundWindow() };
++        assert!(!foreground.is_null());
++        // NOSIZE | NOACTIVATE | NOOWNERZORDER, behind all foreground apps.
++        assert_ne!(unsafe { SetWindowPos(hwnd, 1usize as Hwnd, -30000, -30000, 0, 0, 0x213) }, 0);
++        let ticket = capture(std::process::id()).expect("unique synthetic window");
++        // As with Chromium, process ShowWindowAsync on a separate UI thread.
++        #[repr(C)]
++        struct Msg {
++            hwnd: Hwnd, message: u32, wparam: usize, lparam: isize,
++            time: u32, x: i32, y: i32, private: u32,
++        }
++        #[link(name = "user32")]
++        unsafe extern "system" {
++            fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
++            fn DispatchMessageW(msg: *const Msg) -> isize;
++        }
++        let worker = thread::spawn(move || restore(ticket));
++        let deadline = Instant::now() + Duration::from_secs(3);
++        while !worker.is_finished() && Instant::now() < deadline {
++            let mut msg = std::mem::MaybeUninit::<Msg>::uninit();
++            if unsafe { PeekMessageW(msg.as_mut_ptr(), hwnd, 0, 0, 1) } != 0 {
++                unsafe { DispatchMessageW(msg.as_ptr()) };
++            }
++            thread::sleep(Duration::from_millis(2));
++        }
++        let guard = worker.join().expect("restoration worker").expect("restore without activation");
++        guard.confirm().expect("same visible background window");
++        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
++        windows.remove(hwnd);
++        assert!(guard.confirm().is_err());
++        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
++    }
++
+     #[test]
+     fn actual_hidden_replacement_and_multiple_candidates_are_rejected_without_showing() {
+         let mut windows = HiddenWindows::new();
+--- a/crates/browseros-core/src/pages.rs
++++ b/crates/browseros-core/src/pages.rs
+@@ -465,7 +465,7 @@
+     ) -> Result<PageInfo, CoreError>
+     where
+         F: FnOnce(u32, i64, TargetId) -> Fut + Send,
+-        Fut: std::future::Future<Output = Result<(), CoreError>> + Send,
++        Fut: std::future::Future<Output = Result<RestoreCheck, CoreError>> + Send,
+     {
+         let info = self
+             .get_info(page_id.clone())
+@@ -558,33 +558,39 @@
+                 .and_then(Value::as_u64)
+                 .and_then(|id| u32::try_from(id).ok())
+                 .ok_or_else(|| CoreError::Message("Invalid browser process identity".into()))?;
+-            restore(pid, id, info.target_id.clone()).await?;
+-            let checked: Value = root
+-                .send(
+-                    "Browser.getWindowForTarget",
+-                    json!({"targetId": info.target_id.as_str()}),
+-                )
+-                .await?;
+-            let checked_windows: Value = root.send("Browser.getWindows", json!({})).await?;
+-            let still_visible = checked_windows
+-                .get("windows")
+-                .and_then(Value::as_array)
+-                .is_some_and(|ws| {
+-                    ws.iter().any(|w| {
+-                        w.get("windowId").and_then(Value::as_i64) == Some(id)
+-                            && w.get("isVisible").and_then(Value::as_bool) == Some(true)
+-                    })
+-                });
+-            if checked.get("windowId").and_then(Value::as_i64) != Some(id)
+-                || checked
+-                    .pointer("/bounds/windowState")
+-                    .and_then(Value::as_str)
+-                    != Some("normal")
+-                || !still_visible
+-            {
+-                return Err(CoreError::Message(
+-                    "Unload window restoration not confirmed; action not dispatched".into(),
+-                ));
++            let confirm = restore(pid, id, info.target_id.clone()).await?;
++            // Win32 and Chromium publish restoration separately. Retry only
++            // observations, never the show, navigation or close request.
++            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
++            let timeout = || CoreError::Message(
++                "Unload window confirmation timed out; action not dispatched".into(),
++            );
++            for attempt in 0..=10 {
++                if tokio::time::Instant::now() >= deadline {
++                    return Err(timeout());
++                }
++                let (checked, all): (Value, Value) = tokio::time::timeout_at(deadline, async {
++                    let checked = root.send(
++                        "Browser.getWindowForTarget",
++                        json!({"targetId": info.target_id.as_str()}),
++                    ).await?;
++                    let all = root.send("Browser.getWindows", json!({})).await?;
++                    Ok::<_, CoreError>((checked, all))
++                }).await.map_err(|_| timeout())??;
++                let (state, visible) = restored_state(&checked, &all, id)?;
++                confirm().map_err(CoreError::Message)?;
++                if tokio::time::Instant::now() >= deadline {
++                    return Err(timeout());
++                }
++                if state != "minimized" && visible {
++                    break;
++                }
++                if attempt == 10 {
++                    return Err(CoreError::Message(format!(
++                        "Unload window did not settle (state={state}, visible={visible}); action not dispatched"
++                    )));
++                }
++                sleep(std::time::Duration::from_millis(30)).await;
+             }
+         } else if !matches!(state, "normal" | "maximized" | "fullscreen") {
+             return Err(CoreError::Message(
+@@ -883,12 +889,37 @@
+         .map(|info| info.page_id.clone())
+ }
+ 
++type RestoreCheck = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
++
++fn restored_state<'a>(checked: &'a Value, all: &Value, id: i64) -> Result<(&'a str, bool), CoreError> {
++    let invalid = || CoreError::Message(
++        "Restored window identity missing, changed or ambiguous; action not dispatched".into(),
++    );
++    let windows = all.get("windows").and_then(Value::as_array).ok_or_else(invalid)?;
++    let mut normal = windows.iter().filter(|w| w["windowType"] == "normal");
++    let current = normal.next().ok_or_else(invalid)?;
++    if checked["windowId"].as_i64() != Some(id) || current["windowId"].as_i64() != Some(id)
++        || normal.next().is_some()
++        || windows.iter().filter(|w| w["windowId"].as_i64() == Some(id)).count() != 1
++        || windows.iter().any(|w| !w["windowType"].is_string() || w["windowId"].as_i64().is_none())
++    {
++        return Err(invalid());
++    }
++    let visible = current["isVisible"].as_bool().ok_or_else(|| {
++        CoreError::Message("Restored visibility unknown; action not dispatched".into())
++    })?;
++    match checked.pointer("/bounds/windowState").and_then(Value::as_str) {
++        Some(state @ ("normal" | "maximized" | "minimized")) => Ok((state, visible)),
++        _ => Err(CoreError::Message("Unsupported restored window state; action not dispatched".into())),
++    }
++}
++
+ async fn restore_unload_window(
+     cdp: Arc<dyn CdpConnection>,
+     pid: u32,
+     id: i64,
+     target: TargetId,
+-) -> Result<(), CoreError> {
++) -> Result<RestoreCheck, CoreError> {
+     #[cfg(windows)]
+     {
+         let ticket = tokio::task::spawn_blocking(move || crate::native_window::capture(pid))
+@@ -920,10 +951,11 @@
+                     .into(),
+             ));
+         }
+-        tokio::task::spawn_blocking(move || crate::native_window::restore(ticket))
++        let restored = tokio::task::spawn_blocking(move || crate::native_window::restore(ticket))
+             .await
+             .map_err(|e| CoreError::Message(e.to_string()))?
+-            .map_err(CoreError::Message)
++            .map_err(CoreError::Message)?;
++        Ok(Box::new(move || restored.confirm()))
+     }
+     #[cfg(not(windows))]
+     {
+@@ -959,6 +991,67 @@
+     fn window_json(id: i64, kind: &str, visible: bool, active: bool) -> Value {
+         json!({"windowId":id,"windowType":kind,"bounds":{},"isVisible":visible,
+             "isActive":active,"tabCount":1,"browserContextId":"Default"})
++    }
++
++    #[tokio::test]
++    async fn unload_waits_only_for_known_transient_states_and_confirms_native_order()
++    -> Result<(), Box<dyn Error>> {
++        for (force_error, persistent) in [(false, false), (true, false), (false, true)] {
++            let mut responses = vec![
++                ("Browser.getTabs", json!({"tabs":[tab_json(7,"target-7")]})),
++                ("SystemInfo.getProcessInfo", json!({"processInfo":[{"id":101,"type":"browser"}]})),
++            ];
++            for index in 0..12 {
++                let state = if index < 2 { "minimized" } else { "maximized" };
++                let visible = index >= 3 && !persistent;
++                responses.push(("Browser.getWindowForTarget",
++                    json!({"windowId":3,"bounds":{"windowState":state}})));
++                responses.push(("Browser.getWindows",
++                    json!({"windows":[window_json(3,"normal",visible,false)]})));
++            }
++            let connection = TestConnection::new(responses);
++            let pages = PageManager::new(connection.clone(), PageManagerHooks::default());
++            let id = pages.list().await?[0].page_id.clone();
++            let result = pages.prepare_unload_with(id, None, move |_, _, _| async move {
++                Ok(Box::new(move || {
++                    if force_error { Err(String::from("foreground changed")) } else { Ok(()) }
++                }) as super::RestoreCheck)
++            }).await;
++            assert_eq!(result.is_ok(), !force_error && !persistent);
++            let calls = connection.calls()?;
++            let samples = calls.iter().filter(|c| c.method == "Browser.getWindows").count();
++            if persistent {
++                assert!((2..=12).contains(&samples));
++                let error = result.err().ok_or("expected timeout")?.to_string();
++                assert!(error.contains("did not settle") || error.contains("timed out"));
++            } else {
++                assert_eq!(samples, if force_error { 2 } else { 4 });
++            }
++            assert!(!calls.iter().any(|c| c.method == "Page.close" || c.method == "Page.navigate"));
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn unload_rejects_replacement_ambiguous_or_incomplete_catalog() {
++        let maximized = json!({"windowId":3,"bounds":{"windowState":"maximized"}});
++        let first = window_json(3,"normal",true,false);
++        for windows in [
++            json!([]),
++            json!([window_json(4,"normal",true,false)]),
++            json!([first, window_json(4,"normal",true,false)]),
++            json!([first, first]),
++            json!([first, window_json(3,"popup",true,false)]),
++            json!([{"windowId":3,"windowType":"normal"}]),
++            json!([first, {}]),
++        ] {
++            assert!(super::restored_state(&maximized, &json!({"windows":windows}),3).is_err());
++        }
++        for state in ["unknown","fullscreen"] {
++            assert!(super::restored_state(
++                &json!({"windowId":3,"bounds":{"windowState":state}}),
++                &json!({"windows":[first]}), 3).is_err());
++        }
+     }
+ 
+     #[tokio::test]
+@@ -1008,6 +1101,12 @@
+                 false,
+                 true,
+             ),
++            (
++                json!({"windowId":3,"bounds":{"windowState":"minimized"}}),
++                Some(json!({"windowId":3,"bounds":{"windowState":"maximized"}})),
++                true,
++                true,
++            ),
+         ] {
+             let mut responses = vec![
+                 ("Browser.getTabs", json!({"tabs":[tab_json(7,"target-7")]})),
+@@ -1034,7 +1133,7 @@
+             let result = pages
+                 .prepare_unload_with(id, None, |pid, _, _| async move {
+                     assert_eq!(pid, 101);
+-                    Ok(())
++                    Ok(Box::new(|| Ok(())) as super::RestoreCheck)
+                 })
+                 .await;
+             assert_eq!(result.is_ok(), succeeds);

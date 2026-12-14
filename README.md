@@ -5,6 +5,15 @@ BrowserOS neo. The qualified combination is **BrowserOS neo 0.52.1.1**
 (Chromium 155.0.8318.26) and the protected **Claw Server 0.0.65**.
 Current-PC isolated qualification covers this version pair. Other-PC testing is deferred.
 
+## Background window restoration in v0.1.23
+
+Reinstall the matching server and reconnect existing clients. The server now
+accepts a restored maximized window and briefly rechecks transient visibility.
+It verifies window identity, foreground and stacking order before dispatch.
+An ambiguous result stops the action. The check never replays a close or edit.
+The internal catalog tests cover the bound-page extension. The client tool
+surface and draft protections are unchanged.
+
 ## Repeated observations and reconnection in v0.1.22
 
 1. Call `runtime_status` with no arguments. It reports this stdio client's loaded

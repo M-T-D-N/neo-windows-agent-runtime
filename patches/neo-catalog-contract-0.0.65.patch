@@ -1,0 +1,136 @@
+--- a/crates/browseros-mcp/src/tests.rs
++++ b/crates/browseros-mcp/src/tests.rs
+@@ -485,12 +485,13 @@
+ }
+ 
+ #[test]
+-fn catalog_order_matches_typescript_registry() {
++fn catalog_order_includes_workspace_extension_after_tabs() {
+     let names = catalog().iter().map(|tool| tool.name).collect::<Vec<_>>();
+     assert_eq!(
+         names,
+         vec![
+             "tabs",
++            "workspace_bound_page_v2",
+             "tab_groups",
+             "history",
+             "navigate",
+@@ -521,6 +522,7 @@
+         flags,
+         vec![
+             ("tabs", true),
++            ("workspace_bound_page_v2", false),
+             ("tab_groups", false),
+             ("history", false),
+             ("navigate", true),
+--- a/apps/claw-server-rust/tests/routes.rs
++++ b/apps/claw-server-rust/tests/routes.rs
+@@ -444,6 +444,7 @@
+         listed,
+         vec![
+             "tabs",
++            "workspace_bound_page_v2",
+             "tab_groups",
+             "history",
+             "navigate",
+--- a/apps/claw-server-rust/tests/connections.rs
++++ b/apps/claw-server-rust/tests/connections.rs
+@@ -73,6 +73,9 @@
+         .env(CHILD_CASE, "1")
+         .env(TEST_HOME, root.path())
+         .env("HOME", root.path())
++        .env("USERPROFILE", root.path())
++        .env("APPDATA", root.path().join("Roaming"))
++        .env("LOCALAPPDATA", root.path().join("Local"))
+         .env("CLAUDE_CONFIG_DIR", root.path())
+         .env("XDG_CONFIG_HOME", root.path().join(".config"))
+         .output()?;
+--- a/apps/claw-server-rust/src/api/mcp/effects/expired_recovery.rs
++++ b/apps/claw-server-rust/src/api/mcp/effects/expired_recovery.rs
+@@ -872,6 +872,18 @@
+ 
+     #[tokio::test]
+     async fn bound_reclaim_dispatch_releases_empty_scope_before_actual_cas() -> anyhow::Result<()> {
++        // Enable recovery for this dispatch test alone without racing other tests.
++        if !crate::config::workspace_manual_tab_cleanup() {
++            anyhow::ensure!(std::env::var_os("NEO_DISPATCH_TEST_CHILD").is_none());
++            let name = "api::mcp::effects::expired_recovery::tests::bound_reclaim_dispatch_releases_empty_scope_before_actual_cas";
++            let result = std::process::Command::new(std::env::current_exe()?)
++                .args(["--exact", name, "--nocapture"])
++                .env("NEO_DISPATCH_TEST_CHILD", "1")
++                .env("WORKSPACE_NEO_MANUAL_TAB_CLEANUP", "1")
++                .output()?;
++            anyhow::ensure!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{result:?}");
++            return Ok(());
++        }
+         for restored in [false,true] {
+             let mut call=if restored {restored_fixture("closed",Some("server shutdown"),true,false).await?.0} else {fixture(true,true,false).await?.0};
+             // These helpers replace raw_args after constructing an initial list
+@@ -1128,7 +1140,6 @@
+     #[tokio::test]
+     async fn restored_recovery_all_aliases_commit_once_and_database_failure_preserves_binding()
+     -> anyhow::Result<()> {
+-        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+         for fail in [false, true] {
+             let (call, recorder) =
+                 restored_fixture("closed", Some("server shutdown"), true, false).await?;
+@@ -1157,8 +1168,7 @@
+             recorder.alias_fixture.store(false, Ordering::SeqCst);
+             recorder.calls.lock().unwrap().clear();
+             if fail {
+-                call.state.session_tabs.connection().execute(Statement::from_string(DbBackend::Sqlite,
+-                    "CREATE TRIGGER reject_restored BEFORE INSERT ON session_tabs WHEN NEW.session_id = 's1' BEGIN SELECT RAISE(ABORT, 'synthetic restored failure'); END".to_owned())).await?;
++                call.state.session_tabs.execute_fixture_sql("CREATE TRIGGER reject_restored BEFORE INSERT ON session_tabs WHEN NEW.session_id = 's1' BEGIN SELECT RAISE(ABORT, 'synthetic restored failure'); END").await?;
+             }
+             assert_eq!(reclaim_enabled(&call).await.is_error, fail);
+             let owner = if fail {
+@@ -1370,18 +1380,10 @@
+     #[tokio::test]
+     async fn interrupted_session_recovers_only_its_unclaimed_unchanged_physical_group()
+     -> anyhow::Result<()> {
+-        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+         for changed_target in [false, true] {
+             let (call, browser, page) = fixture(true, true, false).await?;
+-            let db = call.state.session_tabs.connection();
+-            db.execute(Statement::from_string(
+-                DbBackend::Sqlite,
+-                "UPDATE agent_session_ends SET reason = 'server exited' WHERE session_id = 'prior-task'".to_owned(),
+-            )).await?;
+-            db.execute(Statement::from_string(
+-                DbBackend::Sqlite,
+-                "UPDATE session_tabs SET released_at = (SELECT created_at + 1 FROM agent_session_ends WHERE session_id = 'prior-task') WHERE session_id = 'prior-task'".to_owned(),
+-            )).await?;
++            call.state.session_tabs.execute_fixture_sql("UPDATE agent_session_ends SET reason = 'server exited' WHERE session_id = 'prior-task'").await?;
++            call.state.session_tabs.execute_fixture_sql("UPDATE session_tabs SET released_at = (SELECT created_at + 1 FROM agent_session_ends WHERE session_id = 'prior-task') WHERE session_id = 'prior-task'").await?;
+             // A crash label does not allow claiming any currently owned alias.
+             assert!(reclaim_enabled(&call).await.is_error);
+             call.state.sessions.ownership().remove_page(&page).await;
+@@ -1393,11 +1395,9 @@
+ 
+     #[tokio::test]
+     async fn expired_recovery_failed_database_commit_preserves_prior_owner() -> anyhow::Result<()> {
+-        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+         let (call, _, page) = fixture(true, true, false).await?;
+         let before = call.state.sessions.owner_of_page(&page).await;
+-        call.state.session_tabs.connection().execute(Statement::from_string(DbBackend::Sqlite,
+-            "CREATE TRIGGER reject_recovery BEFORE INSERT ON session_tabs WHEN NEW.session_id = 's1' BEGIN SELECT RAISE(ABORT, 'synthetic recovery write failure'); END".to_string())).await?;
++        call.state.session_tabs.execute_fixture_sql("CREATE TRIGGER reject_recovery BEFORE INSERT ON session_tabs WHEN NEW.session_id = 's1' BEGIN SELECT RAISE(ABORT, 'synthetic recovery write failure'); END").await?;
+         assert!(reclaim_enabled(&call).await.is_error);
+         assert_eq!(call.state.sessions.owner_of_page(&page).await, before);
+         assert!(
+--- a/apps/claw-server-rust/src/db/session_tabs.rs
++++ b/apps/claw-server-rust/src/db/session_tabs.rs
+@@ -259,6 +259,13 @@
+     }
+ 
+ impl SessionTabLedger {
++    #[cfg(test)]
++    pub(crate) async fn execute_fixture_sql(&self, sql: &'static str) -> anyhow::Result<()> {
++        use sea_orm::{ConnectionTrait, DbBackend, Statement};
++        self.connection().execute(Statement::from_string(DbBackend::Sqlite, sql.to_owned())).await?;
++        Ok(())
++    }
++
+     #[cfg(test)]
+     pub(crate) fn connection(&self) -> &sea_orm::DatabaseConnection {
+         self.db.connection()

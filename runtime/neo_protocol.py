@@ -7,7 +7,7 @@ import hashlib
 import re
 import unicodedata
 
-VERSION = "0.1.22"
+VERSION = "0.1.23"
 STATUS = "runtime_status"
 STATUS_SCHEMA = {
     "name":STATUS,
