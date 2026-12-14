@@ -19,6 +19,9 @@ ROOT=Path(__file__).resolve().parent
 
 
 def unqualified_browser_commands(command,profile):
+    # A cross-drive test runner cannot express the profile relative to cwd.
+    # Keep the same-drive alias case and still supply a relative path elsewhere.
+    base = Path.cwd() if Path(profile).drive.lower() == Path.cwd().drive.lower() else Path(profile).parent
     # Counterexamples from Chromium's post-argv semantics, plus conservative
     # canonical-input boundaries. Fixtures have their profile at argv[2].
     return {
@@ -31,7 +34,7 @@ def unqualified_browser_commands(command,profile):
         'single-alias':command[:2]+['/SINGLE-ARGUMENT=value']+command[2:],
         'program-only-profile':[command[2]]+command[1:2]+command[3:],
         'empty-program':['']+command[1:],
-        'relative-profile':command[:2]+['--user-data-dir='+os.path.relpath(profile)]+command[3:],
+        'relative-profile':command[:2]+['--user-data-dir='+os.path.relpath(profile, start=base)]+command[3:],
         'unicode-space-profile':command+['\u00a0--user-data-dir='+profile+'-other\u00a0'],
         'format-profile':command+['\ufeff--user-data-dir='+profile+'-other\ufeff'],
         'profile-value-space':command[:2]+[command[2]+' ']+command[3:],

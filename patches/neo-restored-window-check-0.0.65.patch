@@ -160,7 +160,40 @@
          let mut windows = HiddenWindows::new();
 --- a/crates/browseros-core/src/pages.rs
 +++ b/crates/browseros-core/src/pages.rs
-@@ -465,7 +465,7 @@
+@@ -73,6 +73,8 @@
+     cdp: Arc<dyn CdpConnection>,
+     hooks: PageManagerHooks,
+     state: Mutex<PageState>,
++    #[cfg(test)]
++    synthetic_restore: bool,
+ }
+ 
+ impl PageManager {
+@@ -86,6 +88,8 @@
+             }),
+             cdp,
+             hooks,
++            #[cfg(test)]
++            synthetic_restore: false,
+         }
+     }
+ 
+@@ -430,7 +434,13 @@
+             .prepare_unload_with(
+                 page_id,
+                 Some(page.target_id.clone()),
+-                move |pid, id, target| restore_unload_window(cdp, pid, id, target),
++                move |pid, id, target| async move {
++                    #[cfg(test)]
++                    if self.synthetic_restore {
++                        return Ok(Box::new(|| Ok(())) as RestoreCheck);
++                    }
++                    restore_unload_window(cdp, pid, id, target).await
++                },
+             )
+             .await?;
+         if page.target_id != info.target_id {
+@@ -465,7 +475,7 @@
      ) -> Result<PageInfo, CoreError>
      where
          F: FnOnce(u32, i64, TargetId) -> Fut + Send,
@@ -169,7 +202,7 @@
      {
          let info = self
              .get_info(page_id.clone())
-@@ -558,33 +558,39 @@
+@@ -558,33 +568,53 @@
                  .and_then(Value::as_u64)
                  .and_then(|id| u32::try_from(id).ok())
                  .ok_or_else(|| CoreError::Message("Invalid browser process identity".into()))?;
@@ -220,6 +253,20 @@
 +                    Ok::<_, CoreError>((checked, all))
 +                }).await.map_err(|_| timeout())??;
 +                let (state, visible) = restored_state(&checked, &all, id)?;
++                if state != "minimized" && visible {
++                    // A target can move to a popup while the old normal window
++                    // remains visible. Bracket inventory with target evidence.
++                    let final_target: Value = tokio::time::timeout_at(deadline, root.send(
++                        "Browser.getWindowForTarget",
++                        json!({"targetId": info.target_id.as_str()}),
++                    )).await.map_err(|_| timeout())??;
++                    let (last_state, _) = restored_state(&final_target, &all, id)?;
++                    if last_state == "minimized" {
++                        return Err(CoreError::Message(
++                            "Target minimized during confirmation; action not dispatched".into(),
++                        ));
++                    }
++                }
 +                confirm().map_err(CoreError::Message)?;
 +                if tokio::time::Instant::now() >= deadline {
 +                    return Err(timeout());
@@ -236,7 +283,7 @@
              }
          } else if !matches!(state, "normal" | "maximized" | "fullscreen") {
              return Err(CoreError::Message(
-@@ -883,12 +889,37 @@
+@@ -883,12 +913,37 @@
          .map(|info| info.page_id.clone())
  }
  
@@ -275,7 +322,7 @@
      #[cfg(windows)]
      {
          let ticket = tokio::task::spawn_blocking(move || crate::native_window::capture(pid))
-@@ -920,10 +951,11 @@
+@@ -920,10 +975,11 @@
                      .into(),
              ));
          }
@@ -289,7 +336,7 @@
      }
      #[cfg(not(windows))]
      {
-@@ -959,6 +991,67 @@
+@@ -959,6 +1015,110 @@
      fn window_json(id: i64, kind: &str, visible: bool, active: bool) -> Value {
          json!({"windowId":id,"windowType":kind,"bounds":{},"isVisible":visible,
              "isActive":active,"tabCount":1,"browserContextId":"Default"})
@@ -334,6 +381,49 @@
 +        Ok(())
 +    }
 +
++    #[tokio::test]
++    async fn target_moving_to_popup_blocks_close_and_navigation_before_dispatch()
++    -> Result<(), Box<dyn Error>> {
++        for navigate in [false, true] {
++            for last in [json!({"windowId":8,"bounds":{"windowState":"normal"}}), json!({}),
++                         json!({"windowId":3,"bounds":{"windowState":"minimized"}})] {
++                let connection = TestConnection::new([
++                    ("Browser.getTabs", json!({"tabs":[tab_json(7,"target-7")]})),
++                    ("Target.attachToTarget", json!({"sessionId":"test-session"})),
++                    ("Page.enable", json!({})), ("DOM.enable", json!({})),
++                    ("Runtime.enable", json!({})), ("Accessibility.enable", json!({})),
++                    ("Runtime.runIfWaitingForDebugger", json!({})),
++                    ("Browser.getWindowForTarget", json!({"windowId":3,"bounds":{"windowState":"minimized"}})),
++                    ("Browser.getWindows", json!({"windows":[window_json(3,"normal",false,false)]})),
++                    ("SystemInfo.getProcessInfo", json!({"processInfo":[{"id":101,"type":"browser"}]})),
++                    ("Browser.getWindowForTarget", json!({"windowId":3,"bounds":{"windowState":"maximized"}})),
++                    ("Browser.getWindows", json!({"windows":[window_json(3,"normal",true,false),
++                                                               window_json(8,"popup",true,false)]})),
++                    ("Browser.getWindowForTarget", last),
++                ]);
++                let mut pages = PageManager::new(connection.clone(), PageManagerHooks::default());
++                pages.synthetic_restore = true;
++                let pages = std::sync::Arc::new(pages);
++                let id = pages.list().await?[0].page_id.clone();
++                let result = if navigate {
++                    let signals = crate::page_signals::PageSignals::new(connection.clone());
++                    crate::navigation::Navigation::new(pages, signals, id).goto("https://example.org").await
++                } else {
++                    pages.close(id).await
++                };
++                let error = result.err().ok_or("unexpected dispatch")?.to_string();
++                assert!(error.contains("action not dispatched"), "{error}");
++                let calls = connection.calls()?;
++                let reads: Vec<_> = calls.iter().filter(|c| c.method == "Browser.getWindowForTarget").collect();
++                assert_eq!(reads.len(), 3);
++                assert!(reads.iter().all(|c| c.params == json!({"targetId":"target-7"})));
++                assert!(!calls.iter().any(|c| matches!(c.method.as_str(),
++                    "Page.close" | "Target.closeTarget" | "Browser.closeTab" | "Page.navigate" | "Browser.moveTab")));
++            }
++        }
++        Ok(())
++    }
++
 +    #[test]
 +    fn unload_rejects_replacement_ambiguous_or_incomplete_catalog() {
 +        let maximized = json!({"windowId":3,"bounds":{"windowState":"maximized"}});
@@ -357,7 +447,7 @@
      }
  
      #[tokio::test]
-@@ -1008,6 +1101,12 @@
+@@ -1008,6 +1168,12 @@
                  false,
                  true,
              ),
@@ -370,7 +460,15 @@
          ] {
              let mut responses = vec![
                  ("Browser.getTabs", json!({"tabs":[tab_json(7,"target-7")]})),
-@@ -1034,7 +1133,7 @@
+@@ -1022,6 +1188,7 @@
+                 ),
+             ];
+             if let Some(value) = restored {
++                responses.push(("Browser.getWindowForTarget", value.clone()));
+                 responses.push(("Browser.getWindowForTarget", value));
+                 responses.push((
+                     "Browser.getWindows",
+@@ -1034,7 +1201,7 @@
              let result = pages
                  .prepare_unload_with(id, None, |pid, _, _| async move {
                      assert_eq!(pid, 101);
