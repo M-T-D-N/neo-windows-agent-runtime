@@ -1,0 +1,4 @@
+[mcp_servers.browseros-neo]
+command = '<RUNTIME>/neo-shim.exe'
+args = ['--config', '<DATA>/config.toml', '--client', 'codex']
+startup_timeout_sec = 20

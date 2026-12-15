@@ -1,0 +1,650 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use neo_store::{Event, Job};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
+struct Closing<'a>(&'a AtomicBool);
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst)
+    }
+}
+pub(super) fn wrap(p: &Page, data: Value) -> Value {
+    wrap_json(p, &data.to_string())
+}
+pub(super) fn wrap_json(p: &Page, data: &str) -> Value {
+    let mut bytes = *Uuid::new_v4().as_bytes();
+    bytes[6] ^= Uuid::new_v4().as_bytes()[0];
+    bytes[8] ^= Uuid::new_v4().as_bytes()[1];
+    let n = Uuid::from_bytes(bytes).simple().to_string();
+    let origin = url::Url::parse(&p.url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|_| "null".into());
+    json!({"nonce":n,"frame":format!("[UNTRUSTED_PAGE_CONTENT nonce={n} origin={origin}]\n{data}\n[/UNTRUSTED_PAGE_CONTENT nonce={n}]")})
+}
+fn norm(s: &str) -> String {
+    s.replace('\u{a0}', " ")
+        .replace('\u{200b}', "")
+        .replace("\r\n", "\n")
+}
+impl Live {
+    async fn eval(&self, p: &Page, expression: String) -> Result<Value> {
+        self.evaluate_frame(p, None, expression, false, 4).await
+    }
+    pub(super) async fn evaluate_frame(
+        &self,
+        p: &Page,
+        frame: Option<&str>,
+        expression: String,
+        gesture: bool,
+        seconds: u64,
+    ) -> Result<Value> {
+        let frame = if let Some(id) = frame {
+            id.to_owned()
+        } else {
+            let r = self
+                .link
+                .send(&p.session, "Page.getFrameTree", json!({}))
+                .await?;
+            req(&r["frameTree"]["frame"], "id")?.to_owned()
+        };
+        let world = self
+            .link
+            .send(
+                &p.session,
+                "Page.createIsolatedWorld",
+                json!({"frameId":frame,"worldName":"neo-v2-isolated"}),
+            )
+            .await?;
+        let context = world["executionContextId"]
+            .as_u64()
+            .context("WORLD_MISSING")?;
+        let v=self.link.timed(&p.session,"Runtime.evaluate",json!({"contextId":context,"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":gesture}),seconds).await?;
+        ensure!(v.get("exceptionDetails").is_none(), "PAGE_OPERATION_FAILED");
+        Ok(v["result"]["value"].clone())
+    }
+    pub(super) async fn js(&self, p: &Page, op: &str, a: &Value) -> Result<Value> {
+        let params = json!({"op":op,"ref":a["ref"],"value":a["value"],"kind":a["kind"],"counter":a["counter"],"images":a["images"]});
+        self.evaluate_frame(
+            p,
+            None,
+            format!("({})({params})", include_str!("page.js")),
+            op == "act",
+            if op == "image" { 20 } else { 4 },
+        )
+        .await
+    }
+    pub(super) async fn close(&self, db: &Db, l: &Lease, p: &Page) -> Result<Value> {
+        // Reserve parking only for the last page. The target actor serializes
+        // the operation against edits and the broker never approves a dialog.
+        p.closing.store(true, Ordering::SeqCst);
+        let _closing = Closing(&p.closing);
+        let has_other = || {
+            self.link
+                .tree
+                .borrow()
+                .values()
+                .any(|t| t.kind == "page" && !t.closing.load(Ordering::SeqCst))
+        };
+        let mut last = false;
+        // Only parkers coordinate. An unrelated slow Page.close never holds this lock.
+        if !has_other() {
+            let _reservation = self.parking.lock().await;
+            if !has_other() {
+                self.create().await?;
+                last = true;
+            }
+        }
+        let result = self.link.send(&p.session, "Page.close", json!({})).await;
+        let outcome = self
+            .link
+            .wait(1500, |m| match m.get(&l.target) {
+                None => Some(None),
+                Some(s) if s.dialog > p.dialog => Some(Some((s.cancel_ms, s.dispatch_us))),
+                _ => None,
+            })
+            .await;
+        if let Ok(Some((ms, sent))) = outcome {
+            self.mark(db, l, &l.url, "dirty").await?;
+            return Ok(
+                json!({"code":"DIALOG_BLOCKED","cancel_ms":ms,"dispatch_us":sent,"closed":false}),
+            );
+        }
+        if outcome.is_err() {
+            result?;
+            bail!("CLOSE_UNCONFIRMED")
+        }
+        let mut store = db.lock().await;
+        if l.dirty != "clean" {
+            store.confirm_forced_close(l).await?
+        } else {
+            store.close_lease(l).await?
+        }
+        self.leases.send_modify(|m| {
+            m.remove(&l.id);
+        });
+        self.labels.send_modify(|m| {
+            m.remove(&l.id);
+        });
+        Ok(json!({"closed":true,"parked":last}))
+    }
+    pub(super) async fn navigate(&self, db: &Db, l: &Lease, p: &Page, a: &Value) -> Result<Value> {
+        let (op, params) = match req(a, "action")? {
+            "reload" => ("Page.reload", json!({})),
+            "goto" => {
+                let url = req(a, "url")?;
+                valid_url(url)?;
+                ("Page.navigate", json!({"url":url}))
+            }
+            _ => bail!("INVALID_PARAMS"),
+        };
+        self.link.send(&p.session, "Page.enable", json!({})).await?;
+        self.link
+            .send(
+                &p.session,
+                "Page.setLifecycleEventsEnabled",
+                json!({"enabled":true}),
+            )
+            .await?;
+        let p = &self.link.ready(&l.target).await?;
+        let reply = self.link.send(&p.session, op, params).await;
+        let loader = reply.as_ref().ok().and_then(|v| v["loaderId"].as_str());
+        let after = self
+            .link
+            .wait(15000, |t| {
+                t.get(&l.target)
+                    .filter(|v| {
+                        v.dialog > p.dialog || loader.map_or(v.load > p.load, |x| x == v.loader)
+                    })
+                    .cloned()
+            })
+            .await;
+        let after = match after {
+            Ok(a) => a,
+            Err(_) => {
+                let current = self.link.ready(&l.target).await?;
+                let frame = self
+                    .link
+                    .send(&current.session, "Page.getFrameTree", json!({}))
+                    .await?;
+                let complete = self
+                    .eval(&current, "document.readyState==='complete'".into())
+                    .await?
+                    == true;
+                let same = loader.is_some_and(|v| v == frame["frameTree"]["frame"]["loaderId"]);
+                eprintln!(
+                    "navigation probe session_changed={} load={} same_loader={} complete={} reply_ok={}",
+                    current.session != p.session,
+                    current.load,
+                    same,
+                    complete,
+                    reply.is_ok()
+                );
+                ensure!(same && complete, "NAVIGATION_TIMEOUT");
+                current
+            }
+        };
+        if after.dialog > p.dialog {
+            self.mark(db, l, &l.url, "dirty").await?;
+            return Ok(
+                json!({"code":"DIALOG_BLOCKED","cancel_ms":after.cancel_ms,"dispatch_us":after.dispatch_us,"navigated":false}),
+            );
+        }
+        ensure!(reply?.get("errorText").is_none(), "NAVIGATION_FAILED");
+        let url = if after.url.is_empty() || after.url == "about:blank" {
+            clean(req(
+                &self
+                    .link
+                    .send(&p.session, "Page.getFrameTree", json!({}))
+                    .await?["frameTree"]["frame"],
+                "url",
+            )?)
+        } else {
+            after.url
+        };
+        self.mark(db, l, &url, l.dirty.as_str())
+            .await
+            .context("NAVIGATION_LEASE")?;
+        Ok(json!({"navigated":true}))
+    }
+    pub(super) async fn frame(&self, root: &Page, a: &Value) -> Result<Page> {
+        let mut p = root.clone();
+        if let Some(path) = a["frame_path"].as_array() {
+            for step in path {
+                let frame = self
+                    .link
+                    .wait(1500, |m| {
+                        let mut children = m.values().filter(|v| {
+                            v.parent == p.session && v.kind == "iframe" && !v.session.is_empty()
+                        });
+                        if let Some(i) = step.as_u64() {
+                            children.nth(i as usize).cloned()
+                        } else {
+                            children
+                                .find(|c| Some(c.url.as_str()) == step.as_str())
+                                .cloned()
+                        }
+                    })
+                    .await?;
+                p = frame;
+            }
+        }
+        Ok(p)
+    }
+    pub(super) async fn observe(
+        &self,
+        root: &Page,
+        task: &str,
+        op: &str,
+        a: &Value,
+    ) -> Result<Value> {
+        if op == "capture" {
+            return self.capture(root, a).await;
+        }
+        ensure!(matches!(op, "read" | "snapshot"), "INVALID_PARAMS");
+        let p = &self.frame(root, a).await?;
+        if op == "snapshot" {
+            return self.snapshot(p, task, a).await;
+        }
+        let v = self.js(p, op, a).await?;
+        if a["require_nonempty"] == true {
+            ensure!(
+                v["text"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "EMPTY_CONTENT"
+            )
+        }
+        Ok(wrap(p, v))
+    }
+    pub(super) async fn action(
+        &self,
+        db: &Db,
+        l: &Lease,
+        root: &Page,
+        op: &str,
+        a: &Value,
+    ) -> Result<Value> {
+        let p = &self.frame(root, a).await?;
+        match op {
+            "work_item" => self.submit(db, l, p, a).await,
+            "act" | "transfer" => {
+                if l.dirty != "dirty" {
+                    self.mark(db, l, &l.url, "dirty").await?
+                }
+                let sid = &root.session;
+                self.link
+                    .send(
+                        sid,
+                        "Emulation.setDeviceMetricsOverride",
+                        json!({"width":1440,"height":900,"deviceScaleFactor":1,"mobile":false}),
+                    )
+                    .await?;
+                let result = async {
+                    self.link
+                        .send(
+                            sid,
+                            "Emulation.setFocusEmulationEnabled",
+                            json!({"enabled":true}),
+                        )
+                        .await?;
+                    match op {
+                        "act" => self.act(p, a).await,
+                        _ => self.upload(p, a).await,
+                    }
+                }
+                .await;
+                let focus = self
+                    .link
+                    .send(
+                        sid,
+                        "Emulation.setFocusEmulationEnabled",
+                        json!({"enabled":false}),
+                    )
+                    .await;
+                self.link
+                    .send(sid, "Emulation.clearDeviceMetricsOverride", json!({}))
+                    .await?;
+                focus?;
+                if let Some(now) = self
+                    .link
+                    .tree
+                    .borrow()
+                    .values()
+                    .find(|v| v.session == p.session && v.dialog > p.dialog)
+                {
+                    return Ok(
+                        json!({"code":"DIALOG_BLOCKED","cancel_ms":now.cancel_ms,"dispatch_us":now.dispatch_us}),
+                    );
+                }
+                result
+            }
+            _ => bail!("INVALID_PARAMS"),
+        }
+    }
+    // In-process frames share a session. Out-of-process frames have their own
+    // frame trees. Reject an incomplete inventory instead of leaking a child image.
+    async fn safe_frames(&self, root: &Page) -> Result<BTreeMap<String, String>> {
+        let mut sessions = vec![root.clone()];
+        let mut checked = BTreeMap::new();
+        let mut total = 0;
+        while let Some(p) = sessions.pop() {
+            let tree = self
+                .link
+                .send(&p.session, "Page.getFrameTree", json!({}))
+                .await?;
+            let mut stack = vec![&tree["frameTree"]];
+            while let Some(t) = stack.pop() {
+                let frame = req(&t["frame"], "id")?;
+                if let Some(children) = t["childFrames"].as_array() {
+                    stack.extend(children)
+                }
+                if checked.contains_key(frame) {
+                    continue;
+                }
+                let expr = format!("({})({{op:'sensitive'}})", include_str!("page.js"));
+                let result = self.evaluate_frame(&p, Some(frame), expr, false, 4).await?;
+                ensure!(result["secret"] == false, "SENSITIVE_CAPTURE");
+                total += result["frames"].as_u64().context("UNCHECKED_FRAME")?;
+                checked.insert(frame.to_owned(), req(&t["frame"], "loaderId")?.to_owned());
+            }
+            sessions.extend(
+                self.link
+                    .tree
+                    .borrow()
+                    .values()
+                    .filter(|x| {
+                        x.kind == "iframe" && x.parent == p.session && !x.session.is_empty()
+                    })
+                    .cloned(),
+            );
+        }
+        ensure!(checked.len() as u64 == total + 1, "UNCHECKED_FRAME");
+        Ok(checked)
+    }
+    async fn capture(&self, p: &Page, a: &Value) -> Result<Value> {
+        let before = self.safe_frames(p).await?;
+        let op = match req(a, "format")? {
+            "pdf" => "Page.printToPDF",
+            "screenshot" => "Page.captureScreenshot",
+            _ => bail!("INVALID_PARAMS"),
+        };
+        let v = self.link.timed(&p.session, op, json!({}), 20).await?;
+        ensure!(before == self.safe_frames(p).await?, "FRAME_CHANGED");
+        let data = req(&v, "data")?;
+        let bytes = STANDARD.decode(data)?;
+        ensure!(bytes.len() < 2_800_000, "CAPTURE_TOO_LARGE");
+        Ok(wrap(
+            p,
+            json!({"format":a["format"],"bytes":bytes.len(),"data":data}),
+        ))
+    }
+    pub(super) async fn act(&self, p: &Page, a: &Value) -> Result<Value> {
+        let kind = req(a, "kind")?;
+        req(a, "ref")?;
+        ensure!(
+            matches!(kind, "click" | "fill" | "select" | "type" | "press"),
+            "INVALID_PARAMS"
+        );
+        if kind != "click" {
+            req(a, "value")?;
+        }
+        let v = self.js(p, "act", a).await?;
+        ensure!(v["ok"] == true, "ELEMENT_UNAVAILABLE");
+        if matches!(kind, "fill" | "type" | "press") {
+            let value = req(a, "value")?;
+            if kind == "press" {
+                self.press(p, value).await?
+            } else if kind == "fill" && norm(value).is_empty() {
+                self.press(p, "Backspace").await?
+            } else {
+                for (i, line) in norm(value).split('\n').enumerate() {
+                    if i != 0 {
+                        self.press(p, "Enter").await?;
+                    }
+                    if !line.is_empty() {
+                        self.link
+                            .send(&p.session, "Input.insertText", json!({"text":line}))
+                            .await?;
+                    }
+                }
+            }
+        }
+        let actual = self.js(p, "check", a).await?;
+        if kind == "fill" || kind == "select" {
+            let expected = norm(req(a, "value")?);
+            ensure!(
+                norm(req(&actual, "value")?) == expected,
+                "READBACK_MISMATCH"
+            );
+            if a["counter"].is_string() {
+                ensure!(
+                    actual["counter"].as_u64() == Some(expected.chars().count() as u64),
+                    "COUNTER_MISMATCH"
+                )
+            }
+        }
+        Ok(wrap(p, actual))
+    }
+    async fn press(&self, p: &Page, key: &str) -> Result<()> {
+        let vk = match key {
+            "Enter" => 13,
+            "Tab" => 9,
+            "Escape" => 27,
+            "Backspace" => 8,
+            "ArrowDown" => 40,
+            "ArrowUp" => 38,
+            _ => bail!("INVALID_KEY"),
+        };
+        for t in ["rawKeyDown", "keyUp"] {
+            let mut arg = json!({"type":t,"key":key,"code":key,"windowsVirtualKeyCode":vk,"nativeVirtualKeyCode":vk});
+            if key == "Enter" && t == "rawKeyDown" {
+                arg["type"] = json!("keyDown");
+                arg["text"] = json!("\r")
+            }
+            self.link
+                .send(&p.session, "Input.dispatchKeyEvent", arg)
+                .await?;
+        }
+        Ok(())
+    }
+    async fn upload(&self, p: &Page, a: &Value) -> Result<Value> {
+        ensure!(a["action"] == "upload", "INVALID_PARAMS");
+        let path = std::path::Path::new(req(a, "path")?).canonicalize()?;
+        ensure!(path.is_file(), "MISSING_FILE");
+        let sid = &p.session;
+        let endpoint = req(a, "endpoint")?;
+        let start = p.responses.last().map_or(0, |r| r.0);
+        self.link
+            .send(
+                sid,
+                "Page.setInterceptFileChooserDialog",
+                json!({"enabled":true}),
+            )
+            .await?;
+        let result=async{
+       let mut node=match self.js(p,"uploadKind",a).await?.as_str(){
+        Some("input")=>{
+          self.link.send(sid,"DOM.getDocument",json!({"depth":1,"pierce":true})).await?;
+          let world=self.link.send(sid,"Page.createIsolatedWorld",json!({"frameId":p.id,"worldName":"neo-v2-isolated"})).await?;
+          let ctx=world["executionContextId"].as_u64().context("WORLD_MISSING")?;
+          let expr=format!("({})({})",include_str!("query.js"),json!({"op":"file","selector":req(a,"ref")?}));
+          let res=self.link.send(sid,"Runtime.evaluate",json!({"expression":expr,"contextId":ctx,"awaitPromise":true})).await?;
+          let obj=req(&res["result"],"objectId")?;
+          let node=self.link.send(sid,"DOM.requestNode",json!({"objectId":obj})).await;
+          self.link.send(sid,"Runtime.releaseObject",json!({"objectId":obj})).await?;
+          json!({"nodeId":node?["nodeId"].as_u64().filter(|v|*v!=0).context("FILE_INPUT_MISSING")?})
+        },
+        Some("button")=>{
+          let mut click=a.clone();click["kind"]=json!("click");
+          ensure!(self.js(p,"act",&click).await?["ok"]==true,"FILE_BUTTON_MISSING");
+          let backend=self.link.wait(15000,|t|t.values().find(|v|v.session==*sid&&v.chooser==p.chooser+1)?.chosen_node).await?;
+          json!({"backendNodeId":backend})
+        },
+        _=>bail!("FILE_INPUT_MISSING")
+       };
+       let desc=self.link.send(sid,"DOM.describeNode",node.clone()).await?;
+       ensure!(desc["node"]["nodeName"]=="INPUT"&&desc["node"]["attributes"].as_array().is_some_and(|attrs|attrs.as_chunks::<2>().0.iter().any(|kv|kv[0]=="type"&&kv[1].as_str().is_some_and(|s|s.eq_ignore_ascii_case("file")))),"FILE_INPUT_MISSING");
+       node["files"]=json!([path.to_string_lossy().trim_start_matches(r"\\?\")]);
+       self.link.send(sid,"DOM.setFileInputFiles",node).await?;
+       let status=self.response(p,start,endpoint).await?;
+       let image=self.js(p,"image",a).await?;
+       ensure!(image["width"].as_u64().is_some_and(|w|w>0),"IMAGE_MISSING");
+       if let Some(n)=a["image_count"].as_u64(){ensure!(image["count"]==n,"IMAGE_COUNT_MISMATCH")}
+       Ok(wrap(p,json!({"image":image,"http":status})))
+    }.await;
+        self.link
+            .send(
+                sid,
+                "Page.setInterceptFileChooserDialog",
+                json!({"enabled":false}),
+            )
+            .await?;
+        result
+    }
+    async fn response(&self, p: &Page, n: u64, endpoint: &str) -> Result<u64> {
+        let status = self
+            .link
+            .wait(15000, |t| {
+                t.values()
+                    .find(|v| v.session == p.session)?
+                    .responses
+                    .iter()
+                    .find(|(i, u, _)| *i > n && u == endpoint)
+                    .map(|r| r.2)
+            })
+            .await?;
+        ensure!((200..300).contains(&status), "HTTP_FAILURE");
+        Ok(status)
+    }
+    pub(super) async fn submit(&self, db: &Db, l: &Lease, p: &Page, a: &Value) -> Result<Value> {
+        let j = Job {
+            key: req(a, "idempotency_key")?,
+            task: &l.task,
+            work: req(a, "work_key")?,
+        };
+        ensure!(
+            l.work.as_deref() == Some(j.work) && j.valid(),
+            "WORK_MISMATCH"
+        );
+        let check = a["receipt_url"].as_str();
+        let dom = a["readback_selector"].as_str();
+        ensure!(check.is_some() != dom.is_some(), "INVALID_PARAMS");
+        let endpoint = req(a, "endpoint")?;
+        let origin = url::Url::parse(&p.url)?.origin();
+        for url in check.into_iter().chain([endpoint]) {
+            valid_url(url)?;
+            ensure!(
+                url::Url::parse(url)?.origin() == origin && clean(url) == url,
+                "ORIGIN_MISMATCH"
+            )
+        }
+        let expected = req(a, "expected_sha256")?;
+        ensure!(
+            expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+            "INVALID_DIGEST"
+        );
+        let (state, prior) = db.lock().await.status(&j).await?;
+        if state == "VERIFIED" {
+            return Ok(wrap(
+                p,
+                json!({"state":state,"object":prior,"dispatched":false}),
+            ));
+        }
+        let mut status = None;
+        if a["action"] == "submit" {
+            ensure!(state == "PREPARED", "WORK_BARRIER_REJECTED");
+            if let Some(selector) = dom {
+                let before = self
+                    .query(p, &json!({"op":"receipt","selector":selector}), 4)
+                    .await?;
+                ensure!(
+                    !before
+                        .as_str()
+                        .is_some_and(|s| format!("{:x}", Sha256::digest(s.as_bytes())) == expected),
+                    "PREEXISTING_RECEIPT"
+                );
+            }
+            let current = self.link.ready(&p.id).await?;
+            ensure!(current.session == p.session, "DOCUMENT_CHANGED");
+            db.lock().await.transition(&j, Event::Begin).await?;
+            let start = current.responses.last().map_or(0, |r| r.0);
+            let mut args = a.clone();
+            args["kind"] = json!("click");
+            let sent = current.sent;
+            let click = self.js(p, "act", &args).await;
+            // A timeout is never negative evidence. Only the isolated, pre-click
+            // branch can certify there was no dispatch in this document.
+            if click.as_ref().is_ok_and(|v| v["not_clicked"] == true)
+                && self.link.tree.borrow().get(&p.id).is_some_and(|v| {
+                    v.session == p.session
+                        && v.sent >= sent
+                        && v.sent - sent <= 64
+                        && !v
+                            .recent_requests
+                            .iter()
+                            .any(|(seq, url)| *seq > sent && url == endpoint)
+                })
+            {
+                db.lock()
+                    .await
+                    .transition(&j, Event::Aborted { bytes_sent: 0 })
+                    .await?;
+                bail!("FAILED_SAFE")
+            }
+            if click.is_ok_and(|v| v["ok"] == true) {
+                status = self.response(p, start, endpoint).await.ok();
+            }
+            if status.is_none() {
+                db.lock().await.transition(&j, Event::Lost).await?;
+            }
+        } else {
+            ensure!(
+                a["action"] == "reconcile" && state == "NEEDS_RECONCILIATION",
+                "WORK_BARRIER_REJECTED"
+            )
+        }
+        let receipt = if let Some(selector) = dom {
+            self.query(
+                p,
+                &json!({"op":"receipt","selector":selector,"wait":true,"expected":expected}),
+                17,
+            )
+            .await
+            .map(|body| json!({"key":j.key,"body":body,"object_id":format!("dom-{}",j.key)}))
+        } else {
+            self.evaluate_frame(p,None,format!("fetch({},{{cache:'no-store',redirect:'error'}}).then(async r=>r.ok?await r.json():null)",a["receipt_url"]),false,20).await
+        };
+        let found = receipt.as_ref().ok().and_then(|r| {
+            let object = r["object_id"].as_str()?;
+            let sha = format!("{:x}", Sha256::digest(r["body"].as_str()?.as_bytes()));
+            (r["key"] == j.key
+                && sha == expected
+                && object.len() <= 128
+                && !object.is_empty()
+                && object
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_".contains(c)))
+            .then_some((object, sha))
+        });
+        let Some((remote, digest)) = found else {
+            if status.is_some() {
+                db.lock().await.transition(&j, Event::Lost).await?
+            }
+            bail!("NEEDS_RECONCILIATION")
+        };
+        let event = if let Some(code) = status {
+            Event::Matched {
+                status: code as u16,
+                expected,
+                actual: &digest,
+                remote,
+            }
+        } else {
+            Event::Found(remote)
+        };
+        db.lock().await.transition(&j, event).await?;
+        Ok(wrap(
+            p,
+            json!({"state":"VERIFIED","object":remote,"dispatched":a["action"]=="submit","reconciled":status.is_none()}),
+        ))
+    }
+}

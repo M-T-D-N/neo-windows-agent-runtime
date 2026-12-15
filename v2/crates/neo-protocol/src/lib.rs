@@ -1,0 +1,291 @@
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+pub mod local;
+pub mod settings;
+pub const LIMIT: usize = 4 * 1024 * 1024;
+pub const VERSION: u32 = 1;
+pub fn frame(data: &Value) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(data)?;
+    ensure!(payload.len() <= LIMIT, "oversized frame");
+    let mut out = (payload.len() as u32).to_le_bytes().to_vec();
+    out.extend(payload);
+    Ok(out)
+}
+pub fn send(s: &mut impl Write, v: &Value) -> Result<()> {
+    s.write_all(&frame(v)?)?;
+    Ok(())
+}
+pub fn receive(s: &mut impl Read) -> Result<Value> {
+    let mut n = [0; 4];
+    s.read_exact(&mut n)?;
+    let n = u32::from_le_bytes(n) as usize;
+    ensure!((1..=LIMIT).contains(&n), "frame length");
+    let mut bytes = vec![0; n];
+    s.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+pub fn ok(id: &Value, result: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+pub fn err(id: &Value, code: i32, message: &str) -> Value {
+    let tag = match code {
+        -32600 => "INVALID_REQUEST",
+        -32601 => "METHOD_NOT_FOUND",
+        -32602 => "INVALID_PARAMS",
+        -32603 => "INTERNAL_ERROR",
+        -32700 => "PARSE_ERROR",
+        -32004 => "WORK_BARRIER_REJECTED",
+        -32005 => "BROWSER_ADAPTER_NOT_ATTACHED",
+        -32006 => "CONFLICT",
+        _ => message,
+    };
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message,"data":{"code":tag}}})
+}
+pub fn tool(id: &Value, data: Value) -> Value {
+    ok(
+        id,
+        json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}],"isError":data["ok"]==false}),
+    )
+}
+pub fn bootstrap(r: &Value, generation: i64, core_only: bool) -> Option<Value> {
+    let meta = json!({"broker_generation":generation,"version":env!("CARGO_PKG_VERSION"),"core_only":core_only});
+    let id = &r["id"];
+    match r["method"].as_str()? {
+        "initialize" => Some(ok(
+            id,
+            json!({"_meta":meta,"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"neo-v2","version":env!("CARGO_PKG_VERSION")}}),
+        )),
+        "ping" => Some(ok(id, json!({"_meta":meta}))),
+        "tools/list" => Some(ok(id, json!({"tools":advertised(core_only),"_meta":meta}))),
+        _ => None,
+    }
+}
+pub const ALIASES: [(&str, &str); 25] = [
+    ("runtime_status", "browser_status"),
+    ("tabs", "tabs"),
+    ("tab_groups", "tabs"),
+    ("history", "navigate"),
+    ("navigate", "navigate"),
+    ("snapshot", "snapshot"),
+    ("diff", "snapshot"),
+    ("act", "act"),
+    ("download", "transfer"),
+    ("upload", "transfer"),
+    ("read", "read"),
+    ("grep", "extract_many"),
+    ("screenshot", "capture"),
+    ("pdf", "capture"),
+    ("wait", "wait_event"),
+    ("windows", "tabs"),
+    ("evaluate", "run_plan"),
+    ("run", "run_plan"),
+    ("name_session", "work_item"),
+    ("save_skill", "run_plan"),
+    ("mark_skill_run", "run_plan"),
+    ("workspace_cleanup", "session.drain_and_cleanup"),
+    ("workspace_work_item", "work_item"),
+    ("observe_many", "extract_many"),
+    ("wait_until", "wait_event"),
+];
+pub fn canonical(n: &str) -> &str {
+    ALIASES.iter().find(|(a, _)| *a == n).map_or(n, |(_, b)| *b)
+}
+pub fn readonly(r: &Value) -> bool {
+    if r["method"] != "tools/call" {
+        return matches!(
+            r["method"].as_str(),
+            Some("initialize" | "ping" | "tools/list")
+        );
+    }
+    let p = &r["params"];
+    let action = p["arguments"]["action"].as_str();
+    fn output(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => m.iter().any(|(k, v)| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "path"
+                        | "filepath"
+                        | "output"
+                        | "file"
+                        | "save"
+                        | "destination"
+                        | "outputpath"
+                        | "output_path"
+                        | "file_path"
+                        | "saveas"
+                        | "save_path"
+                ) || output(v)
+            }),
+            Value::Array(items) => items.iter().any(output),
+            _ => false,
+        }
+    }
+    if output(&p["arguments"]) {
+        return false;
+    }
+    match p["name"].as_str() {
+        Some("history") => !matches!(action, Some("clear" | "delete" | "remove")),
+        Some("workspace_cleanup") => action == Some("inventory"),
+        Some("tabs" | "windows" | "tab_groups") => action == Some("list"),
+        Some("work_item" | "workspace_work_item") => action == Some("status"),
+        Some(
+            "browser_status" | "runtime_status" | "snapshot" | "diff" | "extract_many"
+            | "observe_many" | "read" | "grep" | "wait_event" | "wait_until" | "wait" | "capture"
+            | "screenshot" | "pdf",
+        ) => true,
+        _ => false,
+    }
+}
+pub fn catalog() -> Vec<Value> {
+    let t = json!({"type":"string","minLength":1});
+    let path =
+        json!({"type":"array","items":{"oneOf":[{"type":"integer","minimum":0},t]},"maxItems":16});
+    let items = [
+        ("browser_status", true, json!({}), vec![]),
+        (
+            "tabs",
+            false,
+            json!({"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close"]},"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":t,"url":t,"lease_id":t}),
+            vec!["action"],
+        ),
+        (
+            "snapshot",
+            true,
+            json!({"lease_id":t,"target_id":t,"frame_path":path,"mode":{"enum":["full","diff"]}}),
+            vec![],
+        ),
+        (
+            "extract_many",
+            true,
+            json!({"targets":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"lease_id":t,"target_id":t,"frame_path":path}}},"lease_id":t,"target_id":t,"timeout_ms":{"type":"integer","minimum":1,"maximum":60000,"default":15000},"match":{"enum":["one","first","all"],"default":"one"},"row_selector":t,"selector":t,"fields":{"type":"object","additionalProperties":t},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576},"dedupe_by":t,"contains":t,"frame_path":path,"leases":{"type":"array","items":t,"minItems":1,"maxItems":8,"uniqueItems":true},"selectors":{"type":"array","items":t}}),
+            vec![],
+        ),
+        (
+            "read",
+            true,
+            json!({"lease_id":t,"target_id":t,"frame_path":path,"require_nonempty":{"type":"boolean"}}),
+            vec![],
+        ),
+        (
+            "navigate",
+            false,
+            json!({"lease_id":t,"url":t,"action":{"enum":["goto","reload"]}}),
+            vec!["lease_id", "action"],
+        ),
+        (
+            "act",
+            false,
+            json!({"lease_id":t,"ref":t,"counter":t,"frame_path":path,"kind":{"enum":["click","fill","type","select","press"]},"value":{"type":"string"}}),
+            vec!["lease_id", "kind", "ref"],
+        ),
+        (
+            "run_plan",
+            false,
+            json!({"lease_id":t,"steps":{"maxItems":64,"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["wait","assert","fill","upload","click","verify_net","extract","work_submit","navigate","type","press","select","read","snapshot"]},"assert_url":t,"assert_selector":t,"assert_no_dialog":{"type":"boolean"}},"required":["op"]}}}),
+            vec!["lease_id", "steps"],
+        ),
+        (
+            "wait_event",
+            true,
+            json!({"lease_id":t,"target_id":t,"frame_path":path,"timeout_ms":{"type":"integer"},"quiet_ms":{"type":"integer"},"selector":t,"ref":t,"max_bytes":{"type":"integer","minimum":1,"maximum":536870912},"url_contains":t,"status_min":{"type":"integer"},"status_max":{"type":"integer"},"event":{"enum":["selector_visible","network_match","dom_stable","download_done"]}}),
+            vec!["event"],
+        ),
+        (
+            "work_item",
+            false,
+            json!({"action":{"enum":["prepare","submit","status","reconcile"]},"work_key":t,"ref":t,"frame_path":path,"readback_selector":t,"receipt_url":t,"expected_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"lease_id":t,"endpoint":t,"idempotency_key":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),
+            vec!["action", "work_key", "idempotency_key"],
+        ),
+        (
+            "transfer",
+            false,
+            json!({"lease_id":t,"action":{"enum":["upload","download"]},"ref":t,"path":t,"frame_path":path,"endpoint":t,"max_bytes":{"type":"integer","minimum":1,"maximum":536870912},"url_contains":t,"timeout_ms":{"type":"integer"},"images":t,"image_count":{"type":"integer","minimum":1}}),
+            vec!["lease_id", "action", "ref"],
+        ),
+        (
+            "capture",
+            false,
+            json!({"lease_id":t,"target_id":t,"format":{"enum":["screenshot","pdf"]},"path":t}),
+            vec!["format"],
+        ),
+    ];
+    items.into_iter().map(|(name,ro,properties,required)|json!({"name":name,"annotations":{"readOnlyHint":ro},"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})).collect()
+}
+pub fn advertised(core_only: bool) -> Vec<Value> {
+    let mut tools = catalog();
+    if !core_only {
+        for (legacy, destination) in ALIASES {
+            if legacy == destination {
+                continue;
+            }
+            let ro = readonly(&json!({"method":"tools/call","params":{"name":legacy}}))
+                && !matches!(legacy, "pdf" | "screenshot" | "history");
+            tools.push(json!({"name":legacy,"description":format!("Legacy routing to {destination}"),"inputSchema":{"type":"object","additionalProperties":true},"annotations":{"readOnlyHint":ro}}));
+        }
+    }
+    tools
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compatibility() {
+        let all = advertised(false);
+        assert_eq!(advertised(true).len(), 12);
+        for (alias, _) in ALIASES {
+            assert_eq!(all.iter().filter(|t| t["name"] == alias).count(), 1)
+        }
+        let check = |name: &str, args: Value| {
+            readonly(&json!({"method":"tools/call","params":{"name":name,"arguments":args}}))
+        };
+        assert!(check("workspace_cleanup", json!({"action":"inventory"})));
+        for action in ["check", "finish", "begin"] {
+            assert!(!check("workspace_cleanup", json!({"action":action})));
+        }
+        assert!(check("history", json!({})));
+        for n in ["capture", "pdf", "screenshot"] {
+            assert!(check(n, json!({})));
+            assert!(!check(n, json!({"path":"out"})));
+            assert!(!check(n, json!({"options":{"outputPath":"out"}})));
+        }
+    }
+    #[test]
+    fn wire() -> Result<()> {
+        let s = json!({"title":"테스트日本語"});
+        let b = frame(&s)?;
+        assert_eq!(receive(&mut &b[..])?, s);
+        for bytes in [&b[..3], &b[..b.len() - 1], &[255; 4], &[1, 0, 0, 0, 255]] {
+            assert!(receive(&mut &bytes[..]).is_err())
+        }
+        Ok(())
+    }
+    #[test]
+    fn aliases() {
+        let c = catalog();
+        assert_eq!(c.len(), 12);
+        for (old, n) in ALIASES {
+            assert_eq!(canonical(old), n);
+            assert!(n == "session.drain_and_cleanup" || c.iter().any(|t| t["name"] == n));
+        }
+    }
+    #[test]
+    fn no_mutating_replay() {
+        for n in [
+            "run",
+            "run_plan",
+            "act",
+            "tabs",
+            "navigate",
+            "evaluate",
+            "transfer",
+            "work_item",
+            "unknown",
+        ] {
+            assert!(!readonly(
+                &json!({"method":"tools/call","params":{"name":n,"arguments":{"action":"submit","readOnlyHint":true}}})
+            ));
+        }
+    }
+}

@@ -1,5 +1,11 @@
 # Neo Windows Agent Runtime (unofficial)
 
+**v2.0.0 is available for Windows x64.** [Download the v2 release](https://github.com/M-T-D-N/neo-windows-agent-runtime/releases/tag/v2.0.0) and follow the [v2 setup and build instructions](v2/README_V2.md). Use a fresh, dedicated data directory. The [host guide](v2/SKILL_V2.md) describes task IDs and cleanup. The v2 runtime connects directly to a signed browser and does not need the v1 server overlay.
+
+## Legacy v0.1.23
+
+The files at the repository root and the instructions below apply to v1. Use the [v0.1.23 release](https://github.com/M-T-D-N/neo-windows-agent-runtime/releases/tag/v0.1.23) for matching v1 assets.
+
 Portable Windows launcher, MCP stdio bridge, task tab recovery and cleanup for
 BrowserOS neo. The qualified combination is **BrowserOS neo 0.52.1.1**
 (Chromium 155.0.8318.26) and the protected **Claw Server 0.0.65**.
@@ -447,7 +453,9 @@ PC, including a Unicode path with spaces; other-PC testing remains deferred.
   catalog before use; do not bypass the binary pin.
 
 ```powershell
-py -3.13 install.py --root E:\AgentTools\Neo --server E:\Downloads\browseros-claw-server.exe
+$NeoRoot = Join-Path $env:LOCALAPPDATA "AgentTools\Neo"
+$Downloads = Join-Path $HOME Downloads
+py -3.13 install.py --root $NeoRoot --server "$Downloads\browseros-claw-server.exe"
 ```
 
 The installer creates a private `.venv`, signed browser payload, pinned server,
@@ -456,8 +464,8 @@ It refuses existing nonempty or incomplete installations. Running the same comma
 again verifies the existing installation without resetting its profile. Keep a
 failed installation for diagnosis; choose a fresh root for a new attempt.
 
-For offline dependencies add `--wheelhouse E:\Downloads\NeoWheels`. For a cached
-official installer add `--installer E:\Downloads\BrowserOS_neo_installer.exe`.
+For offline dependencies add `--wheelhouse "$Downloads\NeoWheels"`. For a cached
+official installer add `--installer "$Downloads\BrowserOS_neo_installer.exe"`.
 To test alongside another installation choose all three unused ports explicitly:
 `--proxy-port 19010 --cdp-port 19111 --backend-port 19210`. A single profile must
 never be shared by two active installations.
@@ -488,8 +496,8 @@ before ending browser work. Do not advertise unsupported host features as active
 request may start Neo. You can also launch it explicitly:
 
 ```powershell
-& E:\AgentTools\Neo\runtime\start-neo.ps1
-& E:\AgentTools\Neo\runtime\start-neo.ps1 -Check
+& "$NeoRoot\runtime\start-neo.ps1"
+& "$NeoRoot\runtime\start-neo.ps1" -Check
 ```
 
 Log in locally on each PC. **Never copy cookies, auth tokens, profiles, task UUID
@@ -527,8 +535,8 @@ real image-byte uploads, saved-draft reopening and a durable submit guard. It
 does not sign into or publish to any external site. Use a fresh owned run path:
 
 ```powershell
-Set-Location E:\AgentTools\Neo\runtime
-& ..\.venv\Scripts\python.exe -B -m web_automation serve --state-root 'E:\AgentTools\Neo\local\scratch\editor-trial'
+Set-Location "$NeoRoot\runtime"
+& ..\.venv\Scripts\python.exe -B -m web_automation serve --state-root "$NeoRoot\local\scratch\editor-trial"
 ```
 
 Open the printed loopback URL through Neo MCP. Finish and close only your test

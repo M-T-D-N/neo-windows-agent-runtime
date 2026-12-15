@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "browseros-neo": {
+      "command": "<RUNTIME>/neo-shim.exe",
+      "args": [
+        "--config",
+        "<DATA>/config.toml",
+        "--client",
+        "agy"
+      ]
+    }
+  }
+}

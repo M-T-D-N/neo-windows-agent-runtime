@@ -1,0 +1,282 @@
+use super::*;
+use sqlx::Row;
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lease {
+    pub id: String,
+    pub task: String,
+    pub tier: String,
+    pub work: Option<String>,
+    pub target: String,
+    pub generation: i64,
+    pub url: String,
+    pub dirty: String,
+    pub state: String,
+}
+fn check_fields(url: &str, dirty: &str) -> Result<()> {
+    if url == "about:blank" && matches!(dirty, "clean" | "dirty" | "unknown") {
+        return Ok(());
+    }
+    let u = url::Url::parse(url)?;
+    ensure!(
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && !url.contains(['@', '\\'])
+            && !url.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "unsafe URL"
+    );
+    ensure!(
+        matches!(dirty, "clean" | "dirty" | "unknown"),
+        "invalid lease state"
+    );
+    let q = url.split_once(['?', '#']).map_or("", |(_, s)| s);
+    ensure!(
+        !q.split(['?', '#', '&', ';'])
+            .any(|f| f.split('=').next().is_some_and(|key| key.contains('%')))
+            && !q.split(['?', '#', '&', ';']).any(|field| {
+                matches!(
+                    field
+                        .split('=')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "token"
+                        | "code"
+                        | "key"
+                        | "password"
+                        | "secret"
+                        | "access_token"
+                        | "api_key"
+                        | "refresh_token"
+                )
+            }),
+        "unsafe query"
+    );
+    Ok(())
+}
+impl Store {
+    pub async fn insert_lease(&mut self, l: &Lease) -> Result<()> {
+        check_fields(&l.url, &l.dirty)?;
+        ensure!(
+            valid_id(&l.id)
+                && valid_id(&l.task)
+                && valid_id(&l.target)
+                && l.generation > 0
+                && l.state == "active"
+                && matches!(l.tier.as_str(), "ephemeral" | "durable")
+                && l.work.as_deref().is_none_or(valid_work),
+            "invalid lease"
+        );
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(w) = &l.work {
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM leases WHERE state='active' AND work_key=?)",
+            )
+            .bind(w)
+            .fetch_one(&mut *tx)
+            .await?;
+            ensure!(!taken, "work lease already active");
+        }
+        sqlx::query("INSERT INTO leases(lease_id,task_id,tier,work_key,target_id,browser_generation,last_safe_url,dirty_state,state,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?, 'active',?9,?9)")
+    .bind(&l.id).bind(&l.task).bind(&l.tier).bind(&l.work).bind(&l.target).bind(l.generation).bind(&l.url).bind(&l.dirty).bind(now()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn list_leases(&mut self, task: &str) -> Result<Vec<Lease>> {
+        self.fetch_leases(Some(task), None).await
+    }
+    async fn fetch_leases(&mut self, task: Option<&str>, g: Option<i64>) -> Result<Vec<Lease>> {
+        let rows = sqlx::query("SELECT * FROM leases WHERE (?1 IS NULL OR task_id=?1) AND (?2 IS NULL OR (state='active' AND browser_generation=?2)) ORDER BY lease_id")
+            .bind(task).bind(g).fetch_all(&mut self.db)
+            .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(Lease {
+                    id: r.try_get("lease_id")?,
+                    task: r.try_get("task_id")?,
+                    tier: r.try_get("tier")?,
+                    work: r.try_get("work_key")?,
+                    target: r.try_get("target_id")?,
+                    generation: r.try_get("browser_generation")?,
+                    url: r.try_get("last_safe_url")?,
+                    dirty: r.try_get("dirty_state")?,
+                    state: r.try_get("state")?,
+                })
+            })
+            .collect()
+    }
+    pub async fn update_lease(&mut self, l: &Lease, url: &str, dirty: &str) -> Result<()> {
+        check_fields(url, dirty)?;
+        self.change_lease(l, "active", url, dirty).await
+    }
+    pub async fn expire_lease(&mut self, l: &Lease) -> Result<()> {
+        self.change_lease(l, "expired", &l.url, &l.dirty).await
+    }
+    // Only the browser adapter may confirm physical closure. Never infer it from eligibility.
+    pub async fn close_lease(&mut self, l: &Lease) -> Result<()> {
+        ensure!(l.dirty == "clean", "preserve unresolved content");
+        self.change_lease(l, "closed", &l.url, &l.dirty).await
+    }
+    // Only after an explicit force request and confirmed physical disappearance.
+    // Keep the original dirty state, along with the closure receipt, atomically.
+    pub async fn confirm_forced_close(&mut self, l: &Lease) -> Result<()> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("INSERT INTO forced_closures VALUES(?,?,?,?)")
+            .bind(&l.id)
+            .bind(&l.target)
+            .bind(l.generation)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+        let n=sqlx::query("UPDATE leases SET state='closed',updated_at_ms=? WHERE state='active' AND lease_id=? AND target_id=? AND browser_generation=? AND task_id=? AND dirty_state=? AND dirty_state<>'clean' AND work_key IS ? AND last_safe_url=?")
+          .bind(now()).bind(&l.id).bind(&l.target).bind(l.generation).bind(&l.task).bind(&l.dirty).bind(&l.work).bind(&l.url).execute(&mut *tx).await?;
+        ensure!(n.rows_affected() == 1, "stale lease");
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn change_lease(&mut self, l: &Lease, state: &str, url: &str, dirty: &str) -> Result<()> {
+        let n=sqlx::query("UPDATE leases SET last_safe_url=?,dirty_state=?,state=?,updated_at_ms=? WHERE lease_id=? AND task_id=? AND browser_generation=? AND target_id=? AND state='active' AND last_safe_url=? AND dirty_state=? AND tier=? AND work_key IS ?")
+    .bind(url).bind(dirty).bind(state).bind(now()).bind(&l.id).bind(&l.task).bind(l.generation).bind(&l.target).bind(&l.url).bind(&l.dirty).bind(&l.tier).bind(&l.work).execute(&mut self.db).await?;
+        ensure!(n.rows_affected() == 1, "stale lease");
+        Ok(())
+    }
+}
+impl Store {
+    pub async fn browser_generation(&mut self, id: &str) -> Result<i64> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let old: Option<String> =
+            sqlx::query_scalar("SELECT value FROM runtime_meta WHERE key='browser_identity'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if old.as_deref() != Some(id) {
+            sqlx::query("INSERT INTO runtime_meta VALUES('browser_generation','1',?) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1,updated_at_ms=excluded.updated_at_ms").bind(now()).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO runtime_meta VALUES('browser_identity',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at_ms=excluded.updated_at_ms").bind(id).bind(now()).execute(&mut *tx).await?;
+            sqlx::query("UPDATE leases SET state=CASE tier WHEN 'ephemeral' THEN 'expired' ELSE 'parked' END,updated_at_ms=? WHERE state='active'").bind(now()).execute(&mut *tx).await?;
+        }
+        let g = sqlx::query_scalar(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='browser_generation'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(g)
+    }
+    pub async fn live_leases(&mut self, g: i64) -> Result<Vec<Lease>> {
+        self.fetch_leases(None, Some(g)).await
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn encoded_values_and_blank() -> Result<()> {
+        let mut s = Store::open(Path::new(":memory:")).await?;
+        for (n, url) in [
+            "about:blank",
+            "https://example.invalid/search?q=%ED%95%9C%EA%B8%80&v=%E5%AD%97",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            check_fields(url, "clean")?;
+            sqlx::query(
+                "INSERT INTO leases VALUES(?1,'a','ephemeral',NULL,?1,1,?2,'clean','active',0,0)",
+            )
+            .bind(n.to_string())
+            .bind(url)
+            .execute(&mut s.db)
+            .await?;
+        }
+        for url in [
+            "about:blank#x",
+            "https://example.invalid/?q=%ED&%74oken=abc",
+            "https://example.invalid/?%63ode=abc",
+        ] {
+            assert!(check_fields(url, "clean").is_err());
+            assert!(
+                sqlx::query("UPDATE leases SET last_safe_url=?")
+                    .bind(url)
+                    .execute(&mut s.db)
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn guards_and_crud() -> Result<()> {
+        let mut s = Store::open(Path::new(":memory:")).await?;
+        let mut l = Lease {
+            id: "L-1".into(),
+            task: "owner".into(),
+            tier: "durable".into(),
+            work: Some("A".into()),
+            target: "T1".into(),
+            generation: 1,
+            url: "https://example.invalid/?lang=ko".into(),
+            dirty: "clean".into(),
+            state: "active".into(),
+        };
+        s.insert_lease(&l).await?;
+        let mut b = l.clone();
+        b.id = "L-2".into();
+        b.target = "T2".into();
+        assert!(s.insert_lease(&b).await.is_err());
+        let direct = "INSERT INTO leases SELECT 'L-2',task_id,tier,?, 'T2',browser_generation,?,dirty_state,state,created_at_ms,updated_at_ms FROM leases WHERE lease_id='L-1'";
+        assert!(
+            sqlx::query(direct)
+                .bind("A")
+                .bind(&l.url)
+                .execute(&mut s.db)
+                .await
+                .is_err()
+        );
+        for bad in [
+            "user:pass@example.invalid",
+            "example.invalid/?token=x",
+            "example.invalid/?CoDE=x",
+            "example.invalid/?key=x",
+            "example.invalid/?PASSWORD=x",
+            "example.invalid/?a=1&secret=x",
+            "example.invalid/?%74oken=x",
+        ] {
+            let u = format!("https://{bad}");
+            assert!(check_fields(&u, "clean").is_err());
+            assert!(s.update_lease(&l, &u, "clean").await.is_err());
+            assert!(
+                sqlx::query(direct)
+                    .bind("B")
+                    .bind(&u)
+                    .execute(&mut s.db)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                sqlx::query("UPDATE leases SET last_safe_url=?")
+                    .bind(&u)
+                    .execute(&mut s.db)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(s.list_leases("other").await?.is_empty());
+        s.update_lease(&l, &l.url, "dirty").await?;
+        assert!(s.close_lease(&l).await.is_err());
+        l.dirty = "dirty".into();
+        assert!(s.close_lease(&l).await.is_err());
+        s.expire_lease(&l).await?;
+        s.insert_lease(&b).await?;
+        s.close_lease(&b).await?;
+        assert_eq!(
+            s.list_leases("owner")
+                .await?
+                .iter()
+                .map(|l| l.state.as_str())
+                .collect::<Vec<_>>(),
+            ["expired", "closed"]
+        );
+        Ok(())
+    }
+}
