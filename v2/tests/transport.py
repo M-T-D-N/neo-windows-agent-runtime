@@ -1,5 +1,6 @@
 """Isolated Chromium NetLog correlation. Retain only counters for our loopback paths."""
 
+import hashlib
 import json
 import socket
 import threading
@@ -28,8 +29,7 @@ def launch():
             "--disable-background-networking",
             "--disable-updates",
             "--site-per-process",
-            "--start-minimized",
-            "about:blank",
+            "--no-startup-window",
         ]
     )
     assert b.wait(b.live)[0]["pid"] == proc.pid
@@ -38,7 +38,35 @@ def launch():
 class Connection(b.Handler):
     protocol_version = "HTTP/1.1"
 
+    def do_OPTIONS(self):
+        if self.path != "/guard":
+            return super().do_OPTIONS()
+        self.send_response(204)
+        self.send_header("Neo-Idempotency","atomic-v1")
+        self.end_headers()
+
     def do_GET(self):
+        if self.path == "/receipt":
+            body=json.dumps(self.server.commit).encode()
+            self.send_response(200)
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/guarded":
+            raw="""<input id=attempt value=0><button id=go>go</button>
+            <script>go.onclick=async()=>{
+              attempt.value=Number(attempt.value)+1;
+              await (await fetch('/warm',{cache:'no-store'})).text();
+              try{await fetch('/guard',{method:'POST',headers:{'Idempotency-Key':'KEY'},body:'same'})}catch{}
+            }</script>"""
+            body=raw.replace("KEY",self.server.key).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","text/html")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/probe":
             body = b"""<button id=go>go</button><script>
             document.querySelector('#go').onclick=async()=>{
@@ -59,11 +87,156 @@ class Connection(b.Handler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if self.path == "/guard":
+            value=self.rfile.read(int(self.headers["Content-Length"])).decode()
+            key=self.headers.get("Idempotency-Key")
+            with self.server.lock:
+                self.server.stats["posts"].append(self.client_address[1])
+                if key != self.server.key or value != "same":
+                    self.send_error(409)
+                    return
+                if not self.server.commit:
+                    self.server.commit.update(key=key,body=value,object_id="obj")
+                    self.server.stats["effects"]+=1
+            self.close_connection=True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
         assert self.path == "/drop/" + str(self.server.server_port)
         assert self.rfile.read(int(self.headers["Content-Length"])) == b"test"
         self.server.stats["posts"].append(self.client_address[1])
         self.close_connection = True
         self.connection.shutdown(socket.SHUT_RDWR)
+
+
+class ReplaceForm(b.Handler):
+    # Only the ephemeral test database. Hold the writer after OPTIONS until
+    # Fetch is armed and form B has replaced A. No fixture code in the broker.
+    def do_OPTIONS(self):
+        import sqlite3
+        assert self.path == "/send"
+        lock = sqlite3.connect(b.db)
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+            self.send_response(204)
+            self.send_header("Neo-Idempotency", "atomic-v1")
+            self.end_headers()
+            self.wfile.flush()
+            self.server.authorized.set()
+            self.server.replaced.wait(4)
+        finally:
+            lock.rollback()
+            lock.close()
+
+    def do_GET(self):
+        html = ""
+        if self.path == "/armed":
+            self.server.authorized.wait(4)
+        elif self.path == "/ready":
+            self.server.replaced.set()
+        elif self.path in ("/a", "/b"):
+            html = """<input id=attempt value=0><button id=go>send</button>
+            <script>go.onclick=()=>{attempt.value=+attempt.value+1;
+              fetch('/send',{method:'POST',headers:{'Idempotency-Key':'KEY'},body:location.pathname})};
+            </script>""".replace("KEY", self.server.key)
+            if self.path == "/a":
+                # Intercepted GET fails only after the real Fetch.enable.
+                html += """<script>fetch('/armed').then(async()=>{
+                  for(let i=0;i<150;i++){
+                    try{await fetch('/send',{cache:'no-store'})}
+                    catch{location.replace('/b');return}
+                    await new Promise(r=>setTimeout(r,10))
+                  }
+                })</script>"""
+            else:
+                html += "<script>fetch('/ready')</script>"
+        data = html.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        self.server.posts.append(self.rfile.read(int(self.headers["Content-Length"])))
+        self.send_response(201)
+        self.end_headers()
+
+
+def replace_forms(c):
+    for kind in ("work_item", "run_plan"):
+        with b.Server(("127.0.0.1", 0), ReplaceForm) as server:
+            server.authorized = threading.Event()
+            server.replaced = threading.Event()
+            server.key = hashlib.sha256(("replace:" + kind).encode()).hexdigest()
+            server.posts = []
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                job = dict(work_key="replace:" + kind, idempotency_key=server.key)
+                lease = c.call("tabs", action="open", url=base + "/a",
+                               work_key=job["work_key"], tier="durable")["lease_id"]
+                c.call("work_item", action="prepare", **job)
+                args = dict(**job, ref="#go", endpoint=base + "/send",
+                            receipt_url=base + "/receipt",
+                            expected_sha256=hashlib.sha256(b"/a").hexdigest())
+                if kind == "work_item":
+                    reply = c.raw(kind, action="submit", lease_id=lease, **args)
+                    code = reply.get("error", {}).get("message")
+                else:
+                    reply = c.raw(kind, lease_id=lease, steps=[dict(op="work_submit", **args)])
+                    assert reply["result"]["isError"]
+                    code = reply["result"]["structuredContent"]["code"]
+                assert server.replaced.is_set() and code == "DOCUMENT_CHANGED", (code, server.posts)
+                state = c.call("work_item", action="status", **job)["state"]
+                assert state == "FAILED_SAFE", state
+                assert b.item_value(c, lease, "#attempt") == "0" and not server.posts
+                b.stage("replacement_" + kind, after_fetch_enabled=True, form_b_loaded=True,
+                        clicks=0, posts=len(server.posts), code=code, state=state)
+                c.close(lease)
+            finally:
+                server.shutdown()
+
+
+def guarded(c):
+    with b.Server(("127.0.0.1",0),Connection) as server:
+        server.mode="keep-alive"
+        server.key=hashlib.sha256(b"guard").hexdigest()
+        server.stats={"mode":"guarded","posts":[],"effects":0}
+        server.commit={}
+        server.lock=threading.Lock()
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        base=f"http://127.0.0.1:{server.server_port}"
+        try:
+            for kind in ("unsupported","wrong","guard"):
+                key=hashlib.sha256(kind.encode()).hexdigest()
+                job=dict(work_key="once:"+kind,idempotency_key=key)
+                lease=c.call("tabs", action="open",url=base+"/guarded",work_key=job["work_key"],tier="durable")["lease_id"]
+                c.call("work_item",action="prepare",**job)
+                opts=dict(**job,action="submit",lease_id=lease,ref="#go",
+                          endpoint=base+("/unsupported" if kind=="unsupported" else "/guard"),
+                          receipt_url=base+"/receipt",expected_sha256=hashlib.sha256(b"same").hexdigest())
+                response=c.raw("work_item",**opts)
+                if kind=="guard":
+                    r=b.content(response["result"]["structuredContent"])
+                    assert r["state"]=="VERIFIED" and r["dispatched"] and r["reconciled"]
+                    assert not b.content(c.call("work_item",**opts))["dispatched"]
+                    assert b.item_value(c,lease,"#attempt")=="1"
+                    assert server.stats["effects"]==1 and len(server.stats["posts"])>=1
+                    requests[base+"/guard"]=server.stats
+                    c.close(lease)
+                else:
+                    expected="ORIGIN_IDEMPOTENCY_REQUIRED" if kind=="unsupported" else "NEEDS_RECONCILIATION"
+                    assert response["error"]["message"]==expected,response
+                    assert not server.stats["posts"] and not server.commit
+                    if kind=="unsupported":
+                        assert b.item_value(c,lease,"#attempt")=="0"
+                        c.close(lease)
+                    else:
+                        assert c.call("work_item",action="status",**job)["state"]==expected
+            b.stage("guarded",unsupported_clicks=0,wrong_key_posts=0,
+                    clicks=1,wire_posts=len(server.stats["posts"]),effects=server.stats["effects"])
+        finally:
+            server.shutdown()
 
 
 def compare(c):

@@ -36,7 +36,7 @@ def page():
         + "".join(f"<div>line {i}</div>" for i in range(300))
         + """</div>
     <button id=insert onclick="document.querySelector('#lines').insertAdjacentHTML('afterbegin','<div>top</div>')">insert</button>
-    <button id=loss onclick="fetch('/unknown',{method:'POST',body:'probe'}).catch(()=>{})">loss</button>
+    <button id=loss onclick="fetch('/unknown',{method:'POST',headers:{'Idempotency-Key':'e5c6fde86910ded72db5cc7afc32f850440d4ef7caa5dbb69f5bdc0d3e39cb3b'},body:'probe'}).catch(()=>{})">loss</button>
     <button disabled id=off>not clickable</button>
     <a id=link href=/pending download>split <span>inside</span> text</a>
     <input id=i><select id=pick><option>x</option><option>y</option></select>

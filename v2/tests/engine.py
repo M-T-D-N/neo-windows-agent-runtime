@@ -54,12 +54,12 @@ class Local(b.Handler):
         key = self.path.split("/")[-1]
         data = self.rfile.read(int(self.headers["Content-Length"])).decode()
         receipt = json.loads(data)
-        assert receipt["key"] == hashlib.sha256(key.encode()).hexdigest()
+        assert self.headers["Idempotency-Key"] == receipt["key"] == hashlib.sha256(key.encode()).hexdigest()
         with commit_lock:
             arrivals.setdefault(key, []).append(receipt["attempt"])
             # The browser/network may repeat a POST even after a single click.
             # Model an atomic origin-side idempotency constraint for this case.
-            if key == "lost":
+            if key != "interim":
                 if receipt["key"] not in commits:
                     commits[receipt["key"]] = receipt["body"]
                     posts.setdefault(key, []).append(receipt["body"])
@@ -137,7 +137,7 @@ def page(path):
     $('#save').onclick=async()=>{
         const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(key));
         const id=[...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');
-        const r=await fetch('/save/'+key,{method:'POST',body:JSON.stringify({attempt:++attempt,key:id,body:$('#title').value})}).catch(()=>({ok:key==='lost'||key==='interim'}));
+        const r=await fetch('/save/'+key,{method:'POST',headers:{'Idempotency-Key':id},body:JSON.stringify({attempt:++attempt,key:id,body:$('#title').value})}).catch(()=>({ok:key==='lost'||key==='interim'}));
         if(r.ok)$('#saved').textContent=await (await fetch('/saved/'+key,{cache:'no-store'})).text()
     };
     </script></body>"""
@@ -575,6 +575,8 @@ def run(c):
     concurrent_loss(c, "lost")
     concurrent_loss(c, "interim")
     cases.run(c, size)
+    transport.replace_forms(c)
+    transport.guarded(c)
     transport.compare(c)
     stage(22, individual=baseline, plan=macro, steps=10)
     assert macro["roundtrips"] <= 2 and macro["elapsed_ms"] < 2000

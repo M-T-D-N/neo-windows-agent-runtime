@@ -69,7 +69,14 @@ impl Live {
             p,
             None,
             format!("({})({params})", include_str!("page.js")),
-            op == "act",
+            // A completed edit needs sticky activation for Chromium's beforeunload
+            // protection. Grant it at readback, outside the fill event handlers.
+            (op == "act" && a["kind"] == "click")
+                || (op == "check"
+                    && matches!(
+                        a["kind"].as_str(),
+                        Some("fill" | "type" | "select" | "press")
+                    )),
             if op == "image" { 20 } else { 4 },
         )
         .await
@@ -265,7 +272,7 @@ impl Live {
     ) -> Result<Value> {
         let p = &self.frame(root, a).await?;
         match op {
-            "work_item" => self.submit(db, l, p, a).await,
+            "work_item" => self.submit(db, l, p, a, &self.document(p).await?).await,
             "act" | "transfer" => {
                 if l.dirty != "dirty" {
                     self.mark(db, l, &l.url, "dirty").await?
@@ -367,7 +374,45 @@ impl Live {
             "screenshot" => "Page.captureScreenshot",
             _ => bail!("INVALID_PARAMS"),
         };
-        let v = self.link.timed(&p.session, op, json!({}), 20).await?;
+        // A window created minimized can lack a compositor frame entirely.
+        // Request frames on this CDP session only. No frame is stored or acked.
+        let v = if op == "Page.captureScreenshot" {
+            self.link
+                .send(
+                    &p.session,
+                    "Page.startScreencast",
+                    json!({"format":"png","maxWidth":64,"maxHeight":64}),
+                )
+                .await?;
+            // Both setting and clearing metrics may wait for a compositor
+            // acknowledgement. Always unwind both overrides, even on timeout.
+            let result = async {
+                let metrics = self.link.send(&p.session, "Page.getLayoutMetrics", json!({})).await.context("LAYOUT_FAILED")?;
+                let v = &metrics["cssLayoutViewport"];
+                self.link.timed(&p.session, "Emulation.setDeviceMetricsOverride", json!({
+                    "width":v["clientWidth"],"height":v["clientHeight"],"deviceScaleFactor":1,"mobile":false
+                }), 12).await.context("VIEWPORT_FAILED")?;
+                self.link.timed(&p.session, op, json!({}), 20).await.context("SCREENSHOT_FAILED")
+            }.await;
+            let clear = self
+                .link
+                .timed(
+                    &p.session,
+                    "Emulation.clearDeviceMetricsOverride",
+                    json!({}),
+                    12,
+                )
+                .await;
+            let stop = self
+                .link
+                .send(&p.session, "Page.stopScreencast", json!({}))
+                .await;
+            clear.context("VIEWPORT_RESET_FAILED")?;
+            stop.context("SCREENCAST_STOP_FAILED")?;
+            result?
+        } else {
+            self.link.timed(&p.session, op, json!({}), 20).await?
+        };
         ensure!(before == self.safe_frames(p).await?, "FRAME_CHANGED");
         let data = req(&v, "data")?;
         let bytes = STANDARD.decode(data)?;
@@ -389,7 +434,7 @@ impl Live {
         }
         let v = self.js(p, "act", a).await?;
         ensure!(v["ok"] == true, "ELEMENT_UNAVAILABLE");
-        if matches!(kind, "fill" | "type" | "press") {
+        if v["filled"] != true && matches!(kind, "fill" | "type" | "press") {
             let value = req(a, "value")?;
             if kind == "press" {
                 self.press(p, value).await?
@@ -515,7 +560,14 @@ impl Live {
         ensure!((200..300).contains(&status), "HTTP_FAILURE");
         Ok(status)
     }
-    pub(super) async fn submit(&self, db: &Db, l: &Lease, p: &Page, a: &Value) -> Result<Value> {
+    pub(super) async fn submit(
+        &self,
+        db: &Db,
+        l: &Lease,
+        p: &Page,
+        a: &Value,
+        stamp: &(String, String, String),
+    ) -> Result<Value> {
         let j = Job {
             key: req(a, "idempotency_key")?,
             task: &l.task,
@@ -563,39 +615,146 @@ impl Live {
                     "PREEXISTING_RECEIPT"
                 );
             }
-            let current = self.link.ready(&p.id).await?;
-            ensure!(current.session == p.session, "DOCUMENT_CHANGED");
-            db.lock().await.transition(&j, Event::Begin).await?;
-            let start = current.responses.last().map_or(0, |r| r.0);
-            let mut args = a.clone();
-            args["kind"] = json!("click");
-            let sent = current.sent;
-            let click = self.js(p, "act", &args).await;
-            // A timeout is never negative evidence. Only the isolated, pre-click
-            // branch can certify there was no dispatch in this document.
-            if click.as_ref().is_ok_and(|v| v["not_clicked"] == true)
-                && self.link.tree.borrow().get(&p.id).is_some_and(|v| {
-                    v.session == p.session
-                        && v.sent >= sent
-                        && v.sent - sent <= 64
-                        && !v
-                            .recent_requests
-                            .iter()
-                            .any(|(seq, url)| *seq > sent && url == endpoint)
-                })
-            {
-                db.lock()
-                    .await
-                    .transition(&j, Event::Aborted { bytes_sent: 0 })
+            // The browser can retry one POST below CDP. Require the origin to
+            // declare atomic duplicate suppression *and* check the page sends
+            // this ledger key. Unsupported sites must stop before the click.
+            ensure!(&self.document(p).await? == stamp, "DOCUMENT_CHANGED");
+            let u = url::Url::parse(endpoint)?;
+            ensure!(
+                u.fragment().is_none()
+                    && u.as_str() == endpoint
+                    && (u.scheme() == "https"
+                        || matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
+                "UNSAFE_ENDPOINT"
+            );
+            // Capture the document itself, not a reusable numeric context ID.
+            // OPTIONS and the deferred click belong to one isolated JS realm.
+            let world = self
+                .link
+                .send(
+                    &p.session,
+                    "Page.createIsolatedWorld",
+                    json!({"frameId":p.id,"worldName":"neo-v2-isolated"}),
+                )
+                .await?;
+            let context = world["executionContextId"]
+                .as_u64()
+                .context("WORLD_MISSING")?;
+            let program = r#"(async()=>{
+              const doc=document, url=location.href;
+              const policy=await fetch(ENDPOINT,{method:'OPTIONS',mode:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(3000)});
+              if(!policy.ok || policy.headers.get('Neo-Idempotency')!=='atomic-v1')return null;
+              return ref=>{
+                if(document!==doc || doc.defaultView!==window || location.href!==url)
+                  return {not_clicked:true};
+                return (PAGE_ACTION)({op:'act',kind:'click',ref});
+              }
+            })()"#.replace("PAGE_ACTION",include_str!("page.js")).replacen("ENDPOINT",&a["endpoint"].to_string(),1);
+            let policy = self.link.send(&p.session,"Runtime.evaluate",
+                json!({"contextId":context,"expression":program,"returnByValue":false,"awaitPromise":true})).await?;
+            ensure!(
+                policy["result"]["type"] == "function" && policy.get("exceptionDetails").is_none(),
+                "ORIGIN_IDEMPOTENCY_REQUIRED"
+            );
+            let object = req(&policy["result"], "objectId")?;
+            let dispatch = async {
+                ensure!(&self.document(p).await? == stamp, "DOCUMENT_CHANGED");
+                let current = self.link.ready(&p.id).await?;
+                ensure!(current.session == p.session, "DOCUMENT_CHANGED");
+                let pattern = endpoint
+                    .replace('\\', r"\\")
+                    .replace('?', r"\?")
+                    .replace('*', r"\*");
+                self.link
+                    .send(
+                        &p.session,
+                        "Fetch.enable",
+                        json!({"patterns":[{"urlPattern":pattern,"requestStage":"Request"}]}),
+                    )
                     .await?;
-                bail!("FAILED_SAFE")
+                let execution = async {
+                    db.lock().await.transition(&j, Event::Begin).await?;
+                    *p.submission
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("GUARD_FAILED"))? = Some(wire::Submission {
+                        endpoint: endpoint.into(),
+                        key: j.key.into(),
+                        allowed: false,
+                    });
+                    let start = current.responses.last().map_or(0, |r| r.0);
+                    let sent = current.sent;
+                    // A writer may have waited for another transaction. Nothing has
+                    // been dispatched yet. Fail safely on any generation change.
+                    if self.document(p).await.as_ref().ok() != Some(stamp) {
+                        db.lock()
+                            .await
+                            .transition(&j, Event::Aborted { bytes_sent: 0 })
+                            .await?;
+                        bail!("DOCUMENT_CHANGED")
+                    }
+                    // If navigation races this final check, the original object is
+                    // invalid. Never resolve the selector in a replacement realm.
+                    let click = self.link.send(&p.session,"Runtime.callFunctionOn",json!({
+                    "objectId":object,"functionDeclaration":"function(ref){return this(ref)}",
+                    "arguments":[{"value":a["ref"]}],"returnByValue":true,
+                    "awaitPromise":true,"userGesture":true
+                })).await.map(|reply| reply["result"]["value"].clone());
+                    // A timeout is never negative evidence. Only the isolated, pre-click
+                    // branch can certify there was no dispatch in this document.
+                    if click.as_ref().is_ok_and(|v| v["not_clicked"] == true)
+                        && self.link.tree.borrow().get(&p.id).is_some_and(|v| {
+                            v.session == p.session
+                                && v.sent >= sent
+                                && v.sent - sent <= 64
+                                && !v
+                                    .recent_requests
+                                    .iter()
+                                    .any(|(seq, url)| *seq > sent && url == endpoint)
+                        })
+                    {
+                        db.lock()
+                            .await
+                            .transition(&j, Event::Aborted { bytes_sent: 0 })
+                            .await?;
+                        bail!("FAILED_SAFE")
+                    }
+                    if click.is_ok_and(|v| v["ok"] == true) {
+                        status = self.response(p, start, endpoint).await.ok();
+                    }
+                    let authorized = p
+                        .submission
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("GUARD_FAILED"))?
+                        .as_ref()
+                        .is_some_and(|g| g.allowed);
+                    if !authorized {
+                        db.lock().await.transition(&j, Event::Lost).await?;
+                        bail!("NEEDS_RECONCILIATION")
+                    }
+                    if status.is_none() {
+                        db.lock().await.transition(&j, Event::Lost).await?;
+                    }
+                    anyhow::Ok(())
+                }
+                .await;
+                if let Ok(mut slot) = p.submission.lock() {
+                    *slot = None;
+                }
+                self.link
+                    .send(&p.session, "Fetch.disable", json!({}))
+                    .await?;
+                execution
             }
-            if click.is_ok_and(|v| v["ok"] == true) {
-                status = self.response(p, start, endpoint).await.ok();
-            }
-            if status.is_none() {
-                db.lock().await.transition(&j, Event::Lost).await?;
-            }
+            .await;
+            let _ = self
+                .link
+                .send(
+                    &p.session,
+                    "Runtime.releaseObject",
+                    json!({"objectId":object}),
+                )
+                .await;
+            dispatch?;
         } else {
             ensure!(
                 a["action"] == "reconcile" && state == "NEEDS_RECONCILIATION",

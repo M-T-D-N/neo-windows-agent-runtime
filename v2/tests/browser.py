@@ -297,6 +297,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        if self.path == "/submit?draft=1" or self.path.startswith("/save/") or self.path == "/unknown":
+            self.send_header("Neo-Idempotency","atomic-v1")
+        self.send_header("Connection","close")
+        self.end_headers()
+
     def do_GET(self):
         b = page(self.path)
         self.send_response(200)
@@ -310,7 +317,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.path == "/submit?draft=1":
             received = json.loads(body)
-            receipts.append(received)
+            assert self.headers.get("Idempotency-Key") == received["key"] == idem
+            with receipt_lock:
+                receipts.append(received)
+                committed.setdefault(idem,received)
+                assert committed[idem] == received
             print("http-receipt", len(receipts), received["attempt"], flush=True)
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
@@ -328,6 +339,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 busy = threading.Event()
 done = threading.Event()
 receipts = []
+receipt_lock = threading.Lock()
+committed = {}
 uploads = []
 letter = "두 번째 원고 日本語 #32"
 idem = hashlib.sha256(letter.encode()).hexdigest()
@@ -335,8 +348,13 @@ idem = hashlib.sha256(letter.encode()).hexdigest()
 
 def page(path):
     if path == "/receipt?draft=1":
-        return json.dumps(receipts[-1] if receipts else {}).encode()
+        return json.dumps(committed.get(idem, {})).encode()
     extra = ""
+    if path == "/activation":
+        extra = """<input id=signal><script>
+        const rec=[];
+        for(const ev of ['focus','input'])i.addEventListener(ev,()=>{rec.push(ev+'-'+navigator.userActivation.isActive);signal.value=rec.join(',')})
+        </script>"""
     if path == "/variant":
         extra = """<input type=password value="private-X"><div id=bare contenteditable></div><div id=plain contenteditable="plaintext-only"></div>
         <script>for(let i=1;i<=5;i++){let b=document.createElement('button');b.textContent=i;b.onclick=()=>b.textContent='chosen';document.body.append(b)}
@@ -366,7 +384,7 @@ def page(path):
     if path == "/publish":
         payload = json.dumps({"object_id": "obj-32", "body": letter, "key": idem})
         extra = (
-            """<button id="submit" onclick='this.dataset.n=Number(this.dataset.n||0)+1;fetch("/submit?draft=1",{method:"POST",body:JSON.stringify({..."""
+            """<button id="submit" onclick='this.dataset.n=Number(this.dataset.n||0)+1;fetch("/submit?draft=1",{method:"POST",headers:{"Idempotency-Key":""" + json.dumps(idem) + """},body:JSON.stringify({..."""
             + payload
             + """,attempt:this.dataset.n})})'>Submit</button>"""
         )
@@ -427,6 +445,7 @@ class Observe:
         self.stop = threading.Event()
         self.ready = threading.Event()
         self.changes = 0
+        self.events = []
         self.dialogs = 0
         self.pid = pid
         self.thread = threading.Thread(target=self.observe, daemon=True)
@@ -438,6 +457,7 @@ class Observe:
         def callback(_h, event, h, _obj, _child, _tid, _time):
             if event == 3:
                 self.changes += 1
+                self.events.append(dict(ms=_time, hwnd=h, pid=owner(h), neo=owner(h)==self.pid, iconic=bool(u.IsIconic(h))))
             if event == 0x8002 and owner(h) == self.pid and cls(h) == "#32770":
                 self.dialogs += 1
 
@@ -498,6 +518,10 @@ def security(c):
     try:
         first = c.new("")
         assert before == identity(os.getpid()) and live()[0]["pid"] != before["pid"]
+        pid=live()[0]["pid"]
+        h=wait(lambda: browser_hwnd(pid))
+        assert u.IsIconic(h) and owner(u.GetForegroundWindow()) != pid
+        stage("cold_start",minimized=True,foreground=False)
         physical_close(c, first["lease_id"])
         stage(
             6, stale="foreign listener", auto_recovered=True, foreign_pid_untouched=True
@@ -684,7 +708,7 @@ def drafts(c):
         and receipt["reconciled"]
     )
     assert not content(c.call("work_item", **submit))["dispatched"]
-    assert len(receipts) == 1 and receipts[0]["attempt"] == "1", len(receipts)
+    assert len(committed) == len(receipts) == 1 and receipts[0]["attempt"] == "1", len(receipts)
     assert rows("SELECT state FROM idempotency_ledger") == [("VERIFIED",)]
     stage(
         10,
@@ -693,7 +717,8 @@ def drafts(c):
         distinct_tasks=c.task != agy.task,
         blocked=second["error"]["message"],
         shim_kinds=["codex", "agy"],
-        requests=1,
+        requests=len(receipts),
+        committed=len(committed),
         concurrent=2,
         verified=1,
         response_lost=True,
@@ -798,6 +823,12 @@ def minimized(c):
     samples = []
     with Observe(pid) as obs:
         foreground = u.GetForegroundWindow()
+        assert owner(foreground) != pid
+        activation = c.new("/activation")["lease_id"]
+        fill(c,activation,"trial")
+        events = item_value(c,activation,"#signal")
+        assert events=="input-false",events
+        physical_close(c,activation)
         for i in range(100):
             t = clock()
             l = c.new()
@@ -810,6 +841,8 @@ def minimized(c):
             assert item_value(c, ident) == ""
             assert fill(c, ident, "試験" + str(i)) == "試験" + str(i)
             physical_close(c, ident)
+            if obs.changes or not u.IsIconic(h) or foreground != u.GetForegroundWindow():
+                stage("focus_fault",cycle=i,events=obs.events,initial=foreground,current=u.GetForegroundWindow(),neo=pid)
             assert (
                 u.IsIconic(h)
                 and foreground == u.GetForegroundWindow()
@@ -818,6 +851,7 @@ def minimized(c):
             elapsed.append(ms(t))
             count += 1
     assert prior == {p["targetId"] for p in pages()}
+    assert obs.changes == 0 and foreground == u.GetForegroundWindow(), obs.events
     assert max(twin) < 1000
     stage(
         14,
@@ -825,6 +859,8 @@ def minimized(c):
         twin_median_us=sorted(twin)[50],
         cycles=count,
         foreground_changes=obs.changes,
+        input_events=events,
+        foreground_events=obs.events,
         iconic=True,
         list_median_ms=sorted(samples)[50],
         list_max_ms=max(samples),
@@ -1000,8 +1036,13 @@ def recovery(c):
             f"{dead}\\n/devtools/browser/{uuid.uuid4()}".replace("\\n", "\n")
         )
         t = clock()
-        l = c.new("")
-        assert live()[0]["pid"] != old["pid"]
+        with Observe(0) as obs:
+            l = c.new("")
+            fresh=live()[0]["pid"]
+            h=wait(lambda:browser_hwnd(fresh))
+            assert fresh!=old["pid"] and u.IsIconic(h) and owner(u.GetForegroundWindow())!=fresh
+        assert not any(e["pid"]==fresh for e in obs.events),obs.events
+        stage("warm_start",minimized=True,foreground=False,events=obs.events)
         elapsed = ms(t)
     physical_close(c, l["lease_id"])
     stage("stale", waited_ms=waited, relaunch_ms=elapsed, unbound_port_recovered=True)
@@ -1109,16 +1150,17 @@ def editor_cases(c):
         ("/same-secret", True),
     ]:
         l = c.new(path)["lease_id"]
-        for fmt in ["screenshot", "pdf"]:
+        for fmt in ["screenshot", "pdf", "screenshot"]:
             r = c.raw("capture", lease_id=l, format=fmt)
             if deny:
                 assert r["error"]["message"] == "SENSITIVE_CAPTURE", r.get("error")
             else:
+                assert "result" in r, (path,fmt,r.get("error"))
                 assert content(r["result"]["structuredContent"])["bytes"] > 0, r.get(
                     "error"
                 )
         physical_close(c, l)
-    stage("frames", safe_capture=4, blocked=4)
+    stage("frames", safe_capture=6, blocked=6)
 
 
 def run(c):

@@ -183,8 +183,7 @@ impl Launch {
                 "--disable-background-networking",
                 "--disable-updates",
                 "--site-per-process",
-                "--start-minimized",
-                "about:blank",
+                "--no-startup-window",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

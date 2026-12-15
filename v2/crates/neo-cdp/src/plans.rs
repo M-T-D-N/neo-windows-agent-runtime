@@ -103,7 +103,7 @@ impl Live {
                     }
                     "work_submit" => {
                         args["action"] = json!("submit");
-                        self.submit(db, &l, &p, &args).await?
+                        self.submit(db, &l, &p, &args, &stamp).await?
                     }
                     "extract" => {
                         let rows = self.extract_rows(&p, step).await?;

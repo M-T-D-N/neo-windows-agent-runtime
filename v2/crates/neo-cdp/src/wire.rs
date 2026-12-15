@@ -10,6 +10,7 @@ pub struct Page {
     pub downloads: Vec<Download>,
     pub download_seq: u64,
     pub sent: u64,
+    pub submission: Arc<std::sync::Mutex<Option<Submission>>>,
     pub recent_requests: std::collections::VecDeque<(u64, String)>,
     pub cache: Arc<Mutex<BTreeMap<String, crate::snapshot::Baseline>>>,
     pub loader: String,
@@ -36,6 +37,28 @@ pub struct Download {
     pub url: String,
     pub state: String,
     pub bytes: Option<u64>,
+}
+// Only the target actor can arm a submission. Never copy request headers or
+// bodies into the twin. Transport retries below CDP require origin enforcement.
+pub struct Submission {
+    pub endpoint: String,
+    pub key: String,
+    pub allowed: bool,
+}
+impl Submission {
+    fn permit(&mut self, r: &Value) -> bool {
+        if self.allowed || r["url"] != self.endpoint || r["method"] != "POST" {
+            return false;
+        }
+        let Some(headers) = r["headers"].as_object() else {
+            return false;
+        };
+        let mut keys = headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Idempotency-Key"));
+        self.allowed = keys.next().is_some_and(|(_, v)| v == &self.key) && keys.next().is_none();
+        self.allowed
+    }
 }
 pub type Tree = BTreeMap<String, Page>;
 #[derive(Clone)]
@@ -101,6 +124,15 @@ impl Link {
                        }
                        "Target.targetDestroyed"=>state.send_modify(|t|{t.remove(data["targetId"].as_str().unwrap_or_default());}),
                        "Target.detachedFromTarget"=>state.send_modify(|t|{for p in t.values_mut(){if p.session==data["sessionId"]{p.session.clear()}}}),
+                       "Fetch.requestPaused"=>{
+                          let allow=state.borrow().values().find(|p|p.session==sid)
+                              .and_then(|p|p.submission.lock().ok().map(|mut slot|
+                                  slot.as_mut().is_some_and(|guard|guard.permit(&data["request"]))))
+                              .unwrap_or(false);
+                          let mut params=json!({"requestId":data["requestId"]});
+                          if !allow { params["errorReason"]=json!("BlockedByClient"); }
+                          queue.push(json!({"sessionId":sid,"method":if allow {"Fetch.continueRequest"} else {"Fetch.failRequest"},"params":params}));
+                       }
                        "Browser.downloadWillBegin"=>state.send_modify(|t|{
                           if let Some(p)=t.get_mut(data["frameId"].as_str().unwrap_or_default())&&let Some(id)=data["guid"].as_str(){
                               p.download_seq=p.download_seq.saturating_add(1);

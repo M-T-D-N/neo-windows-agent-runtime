@@ -84,6 +84,7 @@ struct Live {
     leases: watch::Sender<BTreeMap<String, Lease>>,
     labels: watch::Sender<BTreeMap<String, String>>,
     parking: Mutex<()>,
+    first_window: Mutex<()>,
 }
 pub struct Hub {
     cfg: Launch,
@@ -153,6 +154,7 @@ impl Hub {
             leases: watch::channel(leases).0,
             labels: watch::channel(BTreeMap::new()).0,
             parking: Mutex::new(()),
+            first_window: Mutex::new(()),
         }))
     }
     async fn publish(self: &Arc<Self>, s: Arc<Live>) {
@@ -332,14 +334,20 @@ impl Live {
         Ok(out)
     }
     async fn create(&self) -> Result<String> {
-        let v = self
-            .link
-            .send(
-                "",
-                "Target.createTarget",
-                json!({"url":"about:blank","background":true}),
-            )
-            .await?;
+        // Chromium's automatic startup window can reactivate a restored
+        // profile. Serialize only the first window, after target discovery.
+        let empty = || !self.link.tree.borrow().values().any(|t| t.kind == "page");
+        let _first = if empty() {
+            Some(self.first_window.lock().await)
+        } else {
+            None
+        };
+        let mut options = json!({"url":"about:blank","background":true});
+        if empty() {
+            options["newWindow"] = json!(true);
+            options["windowState"] = json!("minimized");
+        }
+        let v = self.link.send("", "Target.createTarget", options).await?;
         let id = req(&v, "targetId")?.to_owned();
         self.link.ready(&id).await?;
         Ok(id)
@@ -447,6 +455,12 @@ impl Live {
                 .filter(|v| v.kind == "page")
                 .cloned()
                 .context("TARGET_NOT_FOUND")?;
+            // Screencast is per session, so two captures cannot share it.
+            if op == "capture" {
+                let _guard = p.gate.write().await;
+                let root = self.link.ready(&target).await?;
+                return self.observe(&root, task, op, a).await;
+            }
             let _guard = p.gate.read().await;
             if op == "wait_event" {
                 let root = self.link.ready(&target).await?;

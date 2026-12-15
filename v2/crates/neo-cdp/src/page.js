@@ -41,6 +41,18 @@ async a=>{
       [...e.children].map(n=>n.textContent).join('\n'):(e.matches('button,a')?text(e):(e.value??text(e)));
     return {value:redact(raw),counter:a.counter?Number(text(document.querySelector(a.counter))):null};
  }
+ // Background fills should never grant transient user activation or focus
+ // the window. Use the isolated realm's setter only for plain text controls.
+ if(a.kind==='fill' && (e instanceof HTMLTextAreaElement ||
+    (e instanceof HTMLInputElement && ['text','search','tel','url','email'].includes(e.type)))){
+   if(e.matches(':disabled')||e.readOnly||!e.getClientRects().length||
+      (e.maxLength>=0&&a.value.length>e.maxLength))return {ok:false};
+   const before=new InputEvent('beforeinput',{bubbles:true,cancelable:true,composed:true,inputType:'insertReplacementText',data:a.value});
+   if(!e.dispatchEvent(before)||!e.isConnected||e.matches(':disabled')||e.readOnly)return {ok:false};
+   e.value=a.value;
+   e.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,inputType:'insertReplacementText',data:a.value}));
+   return {ok:true,filled:true};
+ }
  if(a.kind==='click')e.click();
  else if(a.kind==='select'){e.value=a.value;for(const k of ['input','change'])e.dispatchEvent(new Event(k,{bubbles:true}))}
  else {
