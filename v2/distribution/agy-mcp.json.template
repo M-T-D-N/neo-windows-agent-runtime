@@ -6,7 +6,8 @@
         "--config",
         "<DATA>/config.toml",
         "--client",
-        "agy"
+        "agy",
+        "--shared-host"
       ]
     }
   }

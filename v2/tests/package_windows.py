@@ -209,7 +209,13 @@ def read_catalog(args, environment):
         check=True,
         creationflags=sp.CREATE_NO_WINDOW,
     )
-    init, tools, ping = [json.loads(line)["result"] for line in r.stdout.splitlines()]
+    # Pipelined JSON-RPC replies can complete in any order, including at EOF.
+    replies = [json.loads(line) for line in r.stdout.splitlines()]
+    assert len(replies) == 3 and all(v["jsonrpc"] == "2.0" for v in replies)
+    by_id = {v["id"]: v["result"] for v in replies}
+    assert set(by_id) == {0, 1, 2}
+    init, tools, ping = (by_id[i] for i in range(3))
+    assert init["_meta"] == tools["_meta"] == ping["_meta"]
     assert len(tools["tools"]) == 12 and init["_meta"]["core_only"] and ping is not None
     return init["serverInfo"]["version"]
 

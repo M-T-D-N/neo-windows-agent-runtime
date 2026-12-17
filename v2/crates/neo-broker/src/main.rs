@@ -134,11 +134,32 @@ fn failure(id: &Value, e: anyhow::Error) -> Value {
         _ => err(id, -32603, "internal storage or protocol failure"),
     }
 }
+fn anonymous_read(r: &Value) -> bool {
+    let params = &r["params"];
+    let a = &params["arguments"];
+    neo_protocol::readonly(r)
+        && !["lease_id", "leases"].iter().any(|k| a.get(k).is_some())
+        && !a["targets"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|t| t.get("lease_id").is_some()))
+        && matches!(
+            canonical(params["name"].as_str().unwrap_or_default()),
+            "browser_status"
+                | "tabs"
+                | "session.drain_and_cleanup"
+                | "read"
+                | "snapshot"
+                | "extract_many"
+                | "wait_event"
+                | "capture"
+        )
+}
+
 async fn router(
     db: &Db,
     task: &str,
     r: &Value,
-    provisional: bool,
+    hello: &Value,
     mode: Mode,
     hub: Option<&Arc<neo_cdp::Hub>>,
 ) -> Result<Value> {
@@ -160,13 +181,11 @@ async fn router(
     {
         return Ok(err(id, -32602, "invalid tool params"));
     }
-    // Explicit hook scope is per request. It never changes the session binding.
+    let shared = hello["shared_host"] == true;
+    let provisional = hello["provisional"] == true;
     let compat = method == "tools/call" && name == "workspace_cleanup";
     let action = a["action"].as_str();
-    let requested = if compat
-        && matches!(action, Some("begin" | "check" | "finish"))
-        && a.get("task_id").is_some()
-    {
+    let requested = if method == "tools/call" && a.get("task_id").is_some() {
         match a["task_id"]
             .as_str()
             .and_then(|s| Uuid::parse_str(s).ok())
@@ -179,9 +198,18 @@ async fn router(
         None
     };
     let effective = requested.as_deref().unwrap_or(task);
+    // Dedicated hooks can target an explicit task without rebinding the pipe.
+    if shared {
+        if requested.is_none() && !anonymous_read(r) {
+            return Ok(err(id, -32602, "TASK_ID_REQUIRED"));
+        }
+    } else if task != effective && !(compat && matches!(action, Some("begin" | "check" | "finish")))
+    {
+        return Ok(err(id, -32006, "TASK_SCOPE_MISMATCH"));
+    }
     if compat && action == Some("begin") {
         let mut store = db.lock().await;
-        if task != effective {
+        if !shared && task != effective {
             let old = store.summary(task).await?;
             if !provisional || old["active"] != 0 || old["submitting"] != 0 || old["reconcile"] != 0
             {
@@ -194,6 +222,9 @@ async fn router(
             && let (Some(dst), Some(src)) = (v.as_object_mut(), h.status().as_object())
         {
             dst.extend(src.clone())
+        }
+        if shared {
+            v["shared_host"] = json!(true);
         }
         v["bound"] = json!(!provisional || requested.is_some());
         v["closed"] = json!(0);
@@ -341,7 +372,11 @@ async fn router(
     }
 }
 fn valid_hello(hello: &Value, pid: u32, state_id: &str) -> bool {
-    hello["shim_pid"] == pid && hello["protocol_ver"] == VERSION && hello["state"] == state_id
+    hello["shim_pid"] == pid
+        && hello["protocol_ver"] == VERSION
+        && hello["state"] == state_id
+        && (hello["shared_host"] != true
+            || (hello["client_kind"] == "agy" && hello["provisional"] != true))
 }
 #[test]
 fn handshake_binding() {
@@ -349,6 +384,14 @@ fn handshake_binding() {
     assert!(valid_hello(&hello, 12, "A"));
     assert!(!valid_hello(&hello, 13, "A"));
     assert!(!valid_hello(&hello, 12, "B"));
+    let mut shared = hello.clone();
+    shared["shared_host"] = json!(true);
+    for kind in ["codex", "admin", "agy"] {
+        shared["client_kind"] = json!(kind);
+        assert_eq!(valid_hello(&shared, 12, "A"), kind == "agy");
+    }
+    shared["provisional"] = json!(true);
+    assert!(!valid_hello(&shared, 12, "A"));
     let mut wrong = hello;
     wrong["protocol_ver"] = json!(VERSION + 1);
     assert!(!valid_hello(&wrong, 12, "A"));
@@ -388,10 +431,12 @@ async fn serve(
         "client"
     );
     let single = hello["single"] == true;
-    let task = Uuid::parse_str(hello["task_id"].as_str().unwrap_or_default())?.to_string();
+    let task = Uuid::parse_str(hello["task_id"].as_str().unwrap_or_default())?;
+    ensure!(!task.is_nil(), "nil task");
+    let task = task.to_string();
     reply(
         &mut p,
-        json!({"protocol_ver":VERSION,"pid":std::process::id(),"state":state_id}),
+        json!({"protocol_ver":VERSION,"pid":std::process::id(),"state":state_id,"shared_host":hello["shared_host"] == true}),
     )
     .await?;
     // A single-frame connection is admitted under the spawn mutex before
@@ -405,16 +450,9 @@ async fn serve(
             timeout(DEADLINE, read_tail(&mut p, first)).await??
         };
         ensure!(single || neo_protocol::readonly(&r), "unreserved mutation");
-        let answer = router(
-            &db,
-            &task,
-            &r,
-            hello["provisional"] == true,
-            mode,
-            hub.as_ref(),
-        )
-        .await
-        .unwrap_or_else(|e| failure(&r["id"], e));
+        let answer = router(&db, &task, &r, &hello, mode, hub.as_ref())
+            .await
+            .unwrap_or_else(|e| failure(&r["id"], e));
         reply(&mut p, answer).await?;
         if single {
             // Wait for the client to consume the response and close its end.

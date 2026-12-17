@@ -19,6 +19,8 @@ def launch():
             b.neo,
             "--user-data-dir=" + str(b.profile),
             "--log-net-log=" + str(trace),
+            # Keep the loopback transport probe independent of GPU compositor stalls.
+            "--disable-gpu",
             "--remote-debugging-port=0",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",

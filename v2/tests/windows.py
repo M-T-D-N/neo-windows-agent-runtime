@@ -34,7 +34,7 @@ exe.mkdir(parents=True)
 for binary in (shim, broker):
     shutil.copyfile(binary, exe / binary.name)
 shim, broker = exe / shim.name, exe / broker.name
-alt = exe.parent / "2.1.1" / "neo-broker.exe"
+alt = exe.parent / "2.1.2" / "neo-broker.exe"
 alt.parent.mkdir(parents=True)
 shutil.copyfile(broker, alt)
 
@@ -466,21 +466,21 @@ def exercise(listener):
     out["busy"] = busy_hook()
     port = listener.getsockname()[1]
 
-    def listening():
-        return sorted(
-            {
-                a.pid
-                for a in psutil.net_connections(kind="tcp")
-                if a.status == "LISTEN"
-                and a.laddr.port == 9010
-                and a.laddr.ip in ("0.0.0.0", "127.0.0.1")
-            }
-        )
+    def occupancy():
+        # An outbound socket on 9010 can also deny SO_EXCLUSIVEADDRUSE.
+        sockets = psutil.net_connections(kind="tcp")
+        assert any(a.pid == os.getpid() and a.status == "LISTEN"
+                   and a.laddr == ("127.0.0.1", port) for a in sockets)
+        listeners = sorted({a.pid for a in sockets if a.status == "LISTEN"
+                            and a.laddr.port == 9010 and a.laddr.ip in ("0.0.0.0", "127.0.0.1")})
+        if listeners or port == 9010:
+            return "LISTEN", listeners
+        # series() reached its fallback only after a real bind denial.
+        return "ESTABLISHED", sorted({a.pid for a in sockets if a.laddr.port == 9010
+                                      and a.status == "ESTABLISHED" and a.pid})
 
-    taken = listening()
-    assert (
-        taken and initial["pid"] not in taken and (os.getpid() in taken or port != 9010)
-    )
+    kind, taken = occupancy()
+    assert taken and initial["pid"] not in taken and (os.getpid() in taken or port != 9010)
     assert c.call()["pid"] == initial["pid"]
     p = psutil.Process(initial["pid"])
     t = clock()
@@ -492,7 +492,8 @@ def exercise(listener):
     out["4"] = {
         "occupied_by": taken,
         "own_listener": port,
-        "other_listener_unchanged": taken == listening(),
+        "occupancy_9010": kind,
+        "other_listener_unchanged": (kind, taken) == occupancy(),
         "cpu_percent": idle,
         "duration_ms": elapsed * 1000,
         "adguard": psutil.win_service_get("Adguard Service").status(),

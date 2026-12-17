@@ -236,7 +236,7 @@ pub fn catalog() -> Vec<Value> {
             vec!["format"],
         ),
     ];
-    items.into_iter().map(|(name,ro,properties,required)|json!({"name":name,"annotations":{"readOnlyHint":ro},"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})).collect()
+    items.into_iter().map(|(name,ro,mut properties,required)|{properties["task_id"]=t.clone();json!({"name":name,"annotations":{"readOnlyHint":ro},"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})}).collect()
 }
 pub fn advertised(core_only: bool) -> Vec<Value> {
     let mut tools = catalog();
@@ -255,6 +255,21 @@ pub fn advertised(core_only: bool) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_scope_schema() {
+        for tool in catalog() {
+            let schema = &tool["inputSchema"];
+            assert_eq!(
+                schema["properties"]["task_id"],
+                json!({"type":"string","minLength":1})
+            );
+            assert_eq!(schema["additionalProperties"], false);
+            let mut request = json!({"method":"tools/call","params":{"name":tool["name"],"arguments":{"action":"list"}}});
+            let before = readonly(&request);
+            request["params"]["arguments"]["task_id"] = json!(uuid::Uuid::new_v4().to_string());
+            assert_eq!(before, readonly(&request));
+        }
+    }
     #[test]
     fn compatibility() {
         let all = advertised(false);

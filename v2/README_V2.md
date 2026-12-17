@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.1
+# Neo Windows Agent Runtime 2.1.2
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -16,7 +16,15 @@ The installer writes one UTF-8 config.toml in the data directory. No host settin
 
 Use --config with an absolute file path or set NEO_CONFIG. An explicit file takes precedence. Mixing a file with per-field command-line overrides is rejected. A config file selects profile and state independently of inherited environment defaults. Keep it private to your Windows account. Keep compatibility aliases enabled when using workspace_cleanup for AGY task binding or Codex Stop hooks. The check and finish actions clean up eligible tabs without launching a browser. A standalone hook cannot verify cleanup without a broker. Inspect its warning and the preserved list for unfinished submissions. For inspection alone use inventory. See SKILL_V2.md for host templates.
 
-## Working with 2.1.1
+## Sharing a shim across Antigravity conversations
+
+Use the AGY template with `--client agy --shared-host` only when the host supplies the current Conversation ID on every tool call. Remove `--task-id`, `CODEX_THREAD_ID` and `AGY_CONVERSATION_ID` from that process. Run any Stop hook separately. Both shim and broker must support the shared handshake. Use a dedicated shim when the host cannot reliably provide a trusted conversation UUID.
+
+Pass the actual non-nil UUID as `arguments.task_id`, including on `workspace_cleanup` begin, check and finish. Verify `bound`, `shared_host` and the returned ID on begin. This confirms one call. It never changes the next request. Without an ID only status, tab listing, inventory and lease-free observations without file output are available. Other calls return `TASK_ID_REQUIRED`. A dedicated session rejects a conflicting ID with `TASK_SCOPE_MISMATCH` outside the existing explicit cleanup contract.
+
+Use distinct JSON-RPC IDs and correlate replies by ID. Up to 32 calls can run concurrently after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
+
+## Working with 2.1.2
 
 - For `capture` use a local absolute `path` ending in `.png` for screenshots or `.pdf` for PDF. The existing directory must be free of reparse points. An existing regular file is replaced atomically. Verify `path`, `bytes` and `sha256`. File output must be smaller than 50,000,000 bytes. Inline output must be smaller than 2,800,000 bytes. Sensitive pages remain blocked.
 - Scope `read` and `snapshot` to one element with `root_selector`. Use `>>>` between shadow roots. The returned references work in `act`. Each scope has a separate diff baseline. Use `navigate` with `back` or `forward` without a URL. Check `final_url` and page state after navigation. For `select` pass an enabled option's value or unique trimmed label. Values take priority.
