@@ -7,6 +7,18 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use neo_store::{Event, Job};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
+// The dialog command can lose its session just before targetDestroyed.
+// Only this ambiguous outcome waits for physical disappearance.
+fn close_outcome(current: Option<&Page>, prior: &Page, opted_in: bool) -> Option<Option<Value>> {
+    let Some(page) = current else {
+        return Some(None);
+    };
+    let d = page.denied_since(prior)?;
+    if opted_in && d["dialog_type"] == "beforeunload" && d["handled"] == "unknown" {
+        return None;
+    }
+    Some(Some(d))
+}
 struct Closing<'a>(&'a Live, &'a Page, &'a str);
 impl Drop for Closing<'_> {
     fn drop(&mut self) {
@@ -186,9 +198,9 @@ impl Live {
         )
         .await
     }
-    pub(super) async fn close(&self, db: &Db, l: &Lease, p: &Page) -> Result<Value> {
-        // Reserve parking only for the last page. The target actor serializes
-        // the operation against edits and the broker never approves a dialog.
+    pub(super) async fn close(&self, db: &Db, l: &Lease, p: &Page, a: &Value) -> Result<Value> {
+        ensure!(!p.dialog_pending, "DIALOG_PENDING");
+        // Reserve parking only for the last page, before arming the session.
         p.closing.store(true, Ordering::SeqCst);
         let _closing = Closing(self, p, &l.id);
         self.closing_ids.send_modify(|ids| {
@@ -218,22 +230,30 @@ impl Live {
                 last = true;
             }
         }
+        let arm = p.policy.arm(&p.session, a)?;
         let result = self.link.send(&p.session, "Page.close", json!({})).await;
+        let opted_in = a["dialog_policy"]["mode"] == "accept_beforeunload";
         let outcome = self
             .link
-            .wait(1500, |m| match m.get(&l.target) {
-                None => Some(None),
-                Some(s) => s.denied_since(p).map(Some),
-            })
+            .wait(1500, |m| close_outcome(m.get(&l.target), p, opted_in))
             .await;
-        if let Ok(Some(mut data)) = outcome {
+        drop(arm);
+        // Recheck the final state at timeout. A failed dialog ACK alone proves
+        // neither acceptance nor closure. Never close a lease on transport loss.
+        let blocked = match outcome {
+            Ok(v) => v,
+            Err(_) => match close_outcome(self.link.tree.borrow().get(&l.target), p, false) {
+                Some(v) => v,
+                None => {
+                    result?;
+                    bail!("CLOSE_UNCONFIRMED")
+                }
+            },
+        };
+        if let Some(mut data) = blocked {
             self.mark(db, l, &l.url, "dirty").await?;
             data["closed"] = json!(false);
             return Ok(data);
-        }
-        if outcome.is_err() {
-            result?;
-            bail!("CLOSE_UNCONFIRMED")
         }
         let mut store = db.lock().await;
         if l.dirty != "clean" {
@@ -1082,6 +1102,29 @@ mod unwind_tests {
     use super::*;
     fn error(s: &'static str) -> Result<Value> {
         Err(anyhow::anyhow!(s))
+    }
+    #[test]
+    fn close_waits_for_destroy_after_failed_leave_ack() -> Result<()> {
+        let mut prior = Page::default();
+        prior.session.push_str("editor");
+        let mut current = prior.clone();
+        let args = json!({"dialog_policy":{"mode":"accept_beforeunload"}});
+        let _arm = prior.policy.arm(&prior.session, &args)?;
+        assert_eq!(
+            current.open_dialog(&json!({"type":"beforeunload"})),
+            Some(true)
+        );
+        current.ack_dialog(false);
+        assert_eq!(close_outcome(Some(&current), &prior, true), None);
+        current.dialog_closed();
+        assert_eq!(close_outcome(Some(&current), &prior, true), None);
+        let blocked = close_outcome(Some(&current), &prior, false)
+            .flatten()
+            .context("expected denial if still open")?;
+        assert_eq!(blocked["code"], "DIALOG_BLOCKED");
+        assert_eq!(blocked["handled"], "unknown");
+        assert_eq!(close_outcome(None, &prior, true), Some(None));
+        Ok(())
     }
     #[test]
     fn capture_unwind_priority() {

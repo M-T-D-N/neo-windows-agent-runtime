@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.2
+# Neo Windows Agent Runtime 2.1.3
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -24,7 +24,7 @@ Pass the actual non-nil UUID as `arguments.task_id`, including on `workspace_cle
 
 Use distinct JSON-RPC IDs and correlate replies by ID. Up to 32 calls can run concurrently after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
 
-## Working with 2.1.2
+## Working with 2.1.3
 
 - For `capture` use a local absolute `path` ending in `.png` for screenshots or `.pdf` for PDF. The existing directory must be free of reparse points. An existing regular file is replaced atomically. Verify `path`, `bytes` and `sha256`. File output must be smaller than 50,000,000 bytes. Inline output must be smaller than 2,800,000 bytes. Sensitive pages remain blocked.
 - Scope `read` and `snapshot` to one element with `root_selector`. Use `>>>` between shadow roots. The returned references work in `act`. Each scope has a separate diff baseline. Use `navigate` with `back` or `forward` without a URL. Check `final_url` and page state after navigation. For `select` pass an enabled option's value or unique trimmed label. Values take priority.
@@ -42,12 +42,20 @@ Use distinct JSON-RPC IDs and correlate replies by ID. Up to 32 calls can run co
 
 - Use `browser_status` to attach to a verified running browser without starting Chrome. Check `browser_attached`, `reattaching` and `detached_reason`. Detached tabs can reattach independently. Use `navigate` with `action=reload` for a crashed tab only when safe. Authoritative inventory expires missing leases in the current generation and retains dirty history and submission barriers.
 - Input has three stages. Before dispatch, `dispatched=false` means input was withheld. Once dispatch starts, `dispatched=true` prevents replay. Best-effort observation reports `post_state` as `present`, `element_gone`, `navigated`, `target_closed` or `dialog_opened`. Verify the actual outcome separately, including after a readback mismatch or unknown result.
-- Alerts close automatically. Use `assert_no_dialog` to fail a plan step on an alert. Confirm and prompt default to dismissal. For one authorized act or navigation, `dialog_policy` can specify `{"accept_confirm_contains":"expected text"}` for a matching confirm only, or `{"mode":"defer"}` for manual confirmation or prompt input. Never override beforeunload dismissal or use a policy for work submissions. A closed dialog clears the wait even if its handling outcome remains unknown.
+- Alerts close automatically. Use `assert_no_dialog` to fail a plan step on an alert. Confirm and prompt default to dismissal. For one authorized act or navigation, `dialog_policy` can specify `{"accept_confirm_contains":"expected text"}` for a matching confirm only, or `{"mode":"defer"}` for manual confirmation or prompt input. A closed dialog clears the wait even if its handling outcome remains unknown.
+- By default and during `workspace_cleanup`, Neo dismisses `beforeunload`. After verifying the saved or published content matches the current editor, or when the user explicitly discards those edits, close the owned tab directly with `tabs(action="close", lease_id=…, force=true, dialog_policy={"mode":"accept_beforeunload"})`. Include the current `task_id` on a shared host. Verify `closed` and tab disappearance. Force alone leaves the default dialog decision in place.
+- To leave an editor, set that policy on just the relevant `navigate`, `act` or corresponding `run_plan` step. Check the destination. The first dialog consumes the rule for this session. It dismisses confirms and prompts. Never pass a policy to cleanup, `work_item` or `work_submit`. Preserve unverified drafts at risk of loss and ask for a decision only when needed.
 - Check `opener_id`, `session_state` and `last_dialog` in tab listings. Wait for `popup_opened` on the opener, then `target_closed` on the child. A compact snapshot keeps masked controls, landmark and heading roles and bounded text. Request `compact=true` or inspect `mode=compact` after automatic fallback on large pages.
+
+## Popup ownership in 2.1.3
+
+A new page inherits the original task through its `opener_id` chain within the current browser generation. Each child starts with its own clean ephemeral lease and no work key or label. `wait_event(event="popup_opened")` returns `ownership` and provides a `lease_id` only for `mine`. A different task listing first cannot claim the page. Pages without an opener, parking tabs and descendants of unmanaged pages remain unmanaged.
+
+`workspace_cleanup` with `check` or `finish` and the stop hook close eligible children even without a prior listing. Inventory and status reconcile counts without closing pages. Editing, transfers and dismissed `beforeunload` warnings mark a child dirty and preserve it. Apply the verified closure rule above. A self-closing child leaves no active lease.
 
 ## Popup handling in 2.0.4
 
-Automatically attached pages acknowledge Chromium startup before domain initialization, including an opener left waiting after an early popup close. Explicit debugger waits are preserved. The opener is never clicked again. Popups remain unowned and login or consent stays with the user.
+Automatically attached pages acknowledge Chromium startup before domain initialization, including an opener left waiting after an early popup close. Explicit debugger waits are preserved. The opener is never clicked again. Login and consent stay with the user.
 
 ## Background windows and submission safety in 2.0.2
 

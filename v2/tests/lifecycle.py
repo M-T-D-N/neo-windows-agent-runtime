@@ -240,7 +240,9 @@ def g7(c):
             elapsed.append(b.ms(start))
             assert not obs.changes and b.u.GetForegroundWindow()==fg,obs.events
     assert len(seen)==20 and iframe==10 and not obs.changes
-    b.stage("G7",opened=len(seen),closed=len(elapsed),early=10,redirect_oopif=iframe,
+    ghosts = seen.intersection(t for t, in b.rows("SELECT target_id FROM leases WHERE state='active'"))
+    assert not ghosts, ghosts
+    b.stage("G7",ghosts=len(ghosts),opened=len(seen),closed=len(elapsed),early=10,redirect_oopif=iframe,
             foreground_changes=obs.changes,opener_readbacks=len(elapsed),ms=elapsed)
     b.physical_close(c,l)
 
@@ -268,7 +270,8 @@ def g8(c):
         fg=b.u.GetForegroundWindow()
         for _ in range(100):
             action(c,l,"#hit")
-            assert b.u.IsIconic(h) and b.u.GetForegroundWindow()==fg
+            assert b.u.IsIconic(h) and b.u.GetForegroundWindow()==fg, (
+                b.u.IsIconic(h), b.owner(b.u.GetForegroundWindow()) == pid, obs.events)
         assert b.item_value(c,l,"#hits")=="110"
         file=b.root/"upload.png"
         Image.new("RGB",(9,7),"#123456").save(file)

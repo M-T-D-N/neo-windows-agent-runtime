@@ -103,7 +103,14 @@ impl Live {
                         if op == "verify_net" {
                             args["event"] = json!("network_match");
                         }
-                        let matched = self.wait_event(&p, &args, Some(cursor)).await?;
+                        let matched = if matches!(
+                            args["event"].as_str(),
+                            Some("popup_opened" | "target_closed")
+                        ) {
+                            self.lifecycle(db, &l.task, &p.id, &args).await?
+                        } else {
+                            self.wait_event(&p, &args, Some(cursor)).await?
+                        };
                         ensure!(matched["matched"] == true, "WAIT_TIMEOUT");
                         matched
                     }

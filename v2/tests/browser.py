@@ -208,7 +208,7 @@ async def independent(method, params, session=None):
         return json.loads(response.data)["result"]
 
 
-async def activate_fixture(target):
+async def activate_fixture(target, *, open_report=False):
     _rec, url = live()
     async with (
         aiohttp.ClientSession(trust_env=False) as http,
@@ -245,7 +245,8 @@ async def activate_fixture(target):
             "Runtime.evaluate",
             {
                 "contextId": ctx["executionContextId"],
-                "expression": "navigator.userActivation.hasBeenActive",
+                "expression": ("!!window.open('/report')" if open_report
+                               else "navigator.userActivation.hasBeenActive"),
                 "userGesture": True,
             },
         )

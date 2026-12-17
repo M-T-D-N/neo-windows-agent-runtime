@@ -207,6 +207,14 @@ async fn router(
     {
         return Ok(err(id, -32006, "TASK_SCOPE_MISMATCH"));
     }
+    let target = if method == "tools/call" {
+        canonical(name)
+    } else {
+        "cleanup"
+    };
+    if !neo_protocol::allows_dialog_policy(target, a) {
+        return Ok(err(id, -32602, "INVALID_DIALOG_POLICY"));
+    }
     if compat && action == Some("begin") {
         let mut store = db.lock().await;
         if !shared && task != effective {
@@ -232,10 +240,6 @@ async fn router(
         return Ok(tool(id, v));
     }
     let task = effective;
-    let target = canonical(name);
-    if a.get("dialog_policy").is_some() && !matches!(target, "act" | "navigate") {
-        return Ok(err(id, -32602, "INVALID_DIALOG_POLICY"));
-    }
     if let Some(h) = hub {
         let cleanup = method == "session.drain_and_cleanup"
             || (compat && matches!(action, Some("check" | "finish")));
@@ -320,6 +324,10 @@ async fn router(
         {
             return Ok(err(id, -32602, "unsupported cleanup action"));
         }
+        if let Some(h) = hub {
+            h.try_attach_existing().await;
+            h.sync_active(db).await?;
+        }
         let mut v = db.lock().await.summary(task).await?;
         v["closed"] = json!(0);
         v["cleanupVerified"] = json!(
@@ -341,6 +349,7 @@ async fn router(
         "browser_status" => {
             if let Some(h) = hub {
                 h.try_attach_existing().await;
+                h.sync_active(db).await?;
             }
             let mut v = db.lock().await.summary(task).await?;
             v["pid"] = json!(std::process::id());

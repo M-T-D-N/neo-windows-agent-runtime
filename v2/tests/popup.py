@@ -34,7 +34,9 @@ def run(c):
             return children[0] if len(children) == 1 else None
 
         child = b.wait(loaded, 3)
-        assert child["ownership"] == "unmanaged"
+        assert child["ownership"] == "mine" and child["lease_id"]
+        assert child["opener_id"] == source["target_id"]
+        assert child["tier"] == "ephemeral" and child["dirty"] == "clean"
         assert "Popup loaded" in b.content(c.call("read", target_id=child["target_id"]))["text"]
         assert b.item_value(c, lease, "#count") == "1"
         assert len(c.call("tabs", action="list")["tabs"]) == len(before) + 1

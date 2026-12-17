@@ -24,7 +24,7 @@ impl Link {
             std::sync::atomic::Ordering::SeqCst,
         );
     }
-    pub(crate) async fn lifecycle(&self, id: &str, a: &Value) -> Result<Value> {
+    pub(crate) async fn lifecycle(&self, id: &str, a: &Value, consume: bool) -> Result<Value> {
         let ms = a["timeout_ms"].as_u64().unwrap_or(5000);
         ensure!((1..=30000).contains(&ms), "INVALID_TIMEOUT");
         let popup = a["event"] == "popup_opened";
@@ -54,7 +54,7 @@ impl Link {
                 };
                 if let Some((seq,target,opener,url))=found {
                     if let Some(c)=&cursor{
-                       c.fetch_max(seq,std::sync::atomic::Ordering::SeqCst);
+                       if consume { c.fetch_max(seq,std::sync::atomic::Ordering::SeqCst); }
                        let t=self.tree.borrow();
                        let current=t.get(&target);
                        return Ok(json!({"matched":true,"target_id":target,"opener_id":opener,"url":current.map(|p|&p.url).unwrap_or(&url),"closed":current.is_none(),"seq":seq}));

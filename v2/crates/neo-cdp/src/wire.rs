@@ -656,6 +656,106 @@ fn auto() -> Value {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn popup_chain_and_idle_sync() -> Result<()> {
+        let db = Arc::new(Mutex::new(
+            Store::open(std::path::Path::new(":memory:")).await?,
+        ));
+        let g = db.lock().await.browser_generation("fixture").await?;
+        let root = Lease {
+            id: Uuid::new_v4().simple().to_string(),
+            task: Uuid::new_v4().to_string(),
+            target: "parent".into(),
+            generation: g,
+            url: "about:blank".into(),
+            tier: "durable".into(),
+            dirty: "dirty".into(),
+            state: "active".into(),
+            label: Some("parent".into()),
+            work: Some("editor".into()),
+        };
+        db.lock().await.insert_lease(&root).await?;
+        let mut pages = Tree::new();
+        for (id, opener) in [
+            ("parent", None),
+            ("child", Some("parent")),
+            ("a", Some("child")),
+            ("stranger", None),
+            ("b", Some("stranger")),
+        ] {
+            pages.insert(
+                id.into(),
+                Page {
+                    id: id.into(),
+                    kind: "page".into(),
+                    opener_id: opener.map(String::from),
+                    url: "https://example.invalid/report?token=test#fragment".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let (state, tree) = watch::channel(pages);
+        let live = Live {
+            link: Link {
+                #[cfg(feature = "lifecycle-fixture")]
+                silence: Default::default(),
+                tx: mpsc::channel(1).0,
+                state,
+                tree,
+                lost: watch::channel(false).1,
+                destroyed: watch::channel(0).1,
+                history: watch::channel(history::History::default()).0,
+            },
+            pid: 0,
+            g,
+            downloads: Default::default(),
+            parking: Mutex::new(()),
+            first_window: Mutex::new(()),
+            adopting: Mutex::new(()),
+            closing_ids: watch::channel(Default::default()).0,
+            leases: watch::channel(BTreeMap::from([(root.id.clone(), root.clone())])).0,
+        };
+        tokio::try_join!(live.sync_children(&db), live.sync_children(&db))?;
+        let rows = db.lock().await.live_leases(g).await?;
+        assert_eq!(rows.len(), 3);
+        for id in ["a", "child"] {
+            let l = rows
+                .iter()
+                .find(|l| l.target == id)
+                .context("child missing")?;
+            assert_eq!(l.task, root.task);
+            assert_eq!(l.url, "https://example.invalid/report");
+            assert!(
+                l.work.is_none()
+                    && l.label.is_none()
+                    && l.tier == "ephemeral"
+                    && l.dirty == "clean"
+            );
+        }
+        {
+            // A quiescent tree must make progress with both mutexes held.
+            let _db = db.lock().await;
+            let _guard = live.adopting.lock().await;
+            timeout(Duration::from_secs(1), live.sync_children(&db)).await??;
+            let start = Instant::now();
+            for _ in 0..10000 {
+                live.sync_children(&db).await?;
+            }
+            eprintln!("IDLE_SYNC_NS {}", start.elapsed().as_nanos() / 10000);
+        }
+        live.closing_ids.send_modify(|m| {
+            m.insert(root.id.clone());
+        });
+        live.link.state.send_modify(|t| {
+            t.clear();
+        });
+        live.sync_children(&db).await?;
+        assert_eq!(db.lock().await.live_leases(g).await?, vec![root]);
+        live.closing_ids.send_modify(|m| m.clear());
+        live.sync_children(&db).await?;
+        assert!(db.lock().await.live_leases(g).await?.is_empty());
+        Ok(())
+    }
+    #[tokio::test]
     async fn initialization_requires_every_ack() -> Result<()> {
         for page in [true, false] {
             let (tx, mut rx) = mpsc::channel(10);

@@ -162,7 +162,7 @@ def peers():
             assert data["result"]["structuredContent"]["pid"] == b.broker.pid
         else:
             assert data["error"]["message"] == "BROKER_UNAVAILABLE", data
-    b.stage("H10", accepted=2, rejected=3, shim_build="2.1.2", shim_folder="2.0.5")
+    b.stage("H10", accepted=2, rejected=3, shim_build="2.1.3", shim_folder="2.0.5")
 
 
 def keepalive():
@@ -190,7 +190,7 @@ def run(c):
 
 
 if __name__ == "__main__":
-    binaries = b.root / "agent/2.1.2"
+    binaries = b.root / "agent/2.1.3"
     binaries.mkdir(parents=True)
     for name in ("neo-shim.exe", "neo-broker.exe"):
         shutil.copyfile(b.exe / name, binaries / name)

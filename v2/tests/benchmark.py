@@ -96,7 +96,7 @@ def modern():
         for _ in range(10):
             t = clock()
             c = b.Client(str(uuid.uuid4()))
-            assert rpc(c, "initialize")["serverInfo"]["version"] == "2.1.2"
+            assert rpc(c, "initialize")["serverInfo"]["version"] == "2.1.3"
             assert len(rpc(c, "tools/list")["tools"]) >= 25
             stats.setdefault("initialize_ms", []).append(ms(t))
             clients.append(c)

@@ -138,11 +138,33 @@ pub fn readonly(r: &Value) -> bool {
         _ => false,
     }
 }
+pub fn allows_dialog_policy(op: &str, args: &Value) -> bool {
+    let Some(policy) = args.get("dialog_policy") else {
+        return true;
+    };
+    if policy.as_object().is_none_or(|o| o.len() != 1) {
+        return false;
+    }
+    let leave = policy["mode"] == "accept_beforeunload";
+    match op {
+        "tabs" => args["action"] == "close" && leave,
+        "act" | "navigate" => {
+            leave
+                || policy["mode"] == "defer"
+                || policy["accept_confirm_contains"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
+        }
+        _ => false,
+    }
+}
 pub fn catalog() -> Vec<Value> {
     let t = json!({"type":"string","minLength":1});
     let path =
         json!({"type":"array","items":{"oneOf":[{"type":"integer","minimum":0},t]},"maxItems":16});
-    let policy = json!({"oneOf":[{"type":"object","properties":{"mode":{"const":"defer"}},"required":["mode"],"additionalProperties":false},{"type":"object","properties":{"accept_confirm_contains":{"type":"string","pattern":"\\S","maxLength":1024}},"required":["accept_confirm_contains"],"additionalProperties":false}]});
+    let leave = json!({"type":"object","properties":{"mode":{"const":"accept_beforeunload"}},"required":["mode"],"additionalProperties":false});
+    let policy = json!({"oneOf":[leave,{"type":"object","properties":{"mode":{"const":"defer"}},"required":["mode"],"additionalProperties":false},{"type":"object","properties":{"accept_confirm_contains":{"type":"string","pattern":"\\S","maxLength":1024}},"required":["accept_confirm_contains"],"additionalProperties":false}]});
     let mut step = json!({"op":{"enum":["wait","assert","fill","upload","click","hover","dblclick","scroll","verify_net","extract","work_submit","navigate","type","press","select","read","snapshot"]},
             "ref":t,"value":{"type":"string"},"url":t,"action":{"enum":["goto","reload","back","forward","upload","submit"]},
             "wait_until":{"enum":["load","domcontentloaded"]},"compact":{"type":"boolean"},
@@ -172,7 +194,7 @@ pub fn catalog() -> Vec<Value> {
         (
             "tabs",
             false,
-            json!({"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close"]},"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":{"type":"string","maxLength":180},"url":t,"lease_id":t}),
+            json!({"dialog_policy":leave,"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close"]},"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":{"type":"string","maxLength":180},"url":t,"lease_id":t}),
             vec!["action"],
         ),
         (
@@ -255,6 +277,42 @@ pub fn advertised(core_only: bool) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn leave_policy_scope() {
+        let a = json!({"action":"close","dialog_policy":{"mode":"accept_beforeunload"}});
+        for op in ["tabs", "act", "navigate"] {
+            assert!(allows_dialog_policy(op, &a));
+        }
+        for op in [
+            "cleanup",
+            "work_item",
+            "workspace_cleanup",
+            "run_plan",
+            "transfer",
+        ] {
+            assert!(!allows_dialog_policy(op, &a));
+        }
+        for action in ["open", "list"] {
+            assert!(!allows_dialog_policy(
+                "tabs",
+                &json!({"action":action,"dialog_policy":a["dialog_policy"]})
+            ));
+        }
+        for bad in [
+            Value::Null,
+            json!({"mode":"accept_beforeunload","extra":true}),
+            json!({"mode":"defer"}),
+            json!({"accept_confirm_contains":"ok"}),
+        ] {
+            assert!(!allows_dialog_policy(
+                "tabs",
+                &json!({"action":"close","dialog_policy":bad})
+            ));
+        }
+        assert!(!readonly(
+            &json!({"method":"tools/call","params":{"name":"tabs","arguments":a}})
+        ));
+    }
     #[test]
     fn task_scope_schema() {
         for tool in catalog() {

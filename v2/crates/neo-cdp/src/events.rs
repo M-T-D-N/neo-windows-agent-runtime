@@ -6,6 +6,40 @@ fn timeout_result() -> Value {
     json!({"matched":false,"timed_out":true})
 }
 impl Live {
+    pub(super) async fn lifecycle(
+        &self,
+        db: &Db,
+        task: &str,
+        target: &str,
+        a: &Value,
+    ) -> Result<Value> {
+        // A different task observing a popup must not advance the opener's cursor.
+        let consume = !self
+            .leases
+            .borrow()
+            .values()
+            .any(|l| l.target == target && l.task != task);
+        let mut result = self.link.lifecycle(target, a, consume).await?;
+        if result["matched"] == true {
+            self.sync_children(db).await?;
+            if a["event"] == "popup_opened" {
+                let id = req(&result, "target_id")?;
+                let leases = self.leases.borrow();
+                let owner = leases
+                    .values()
+                    .find(|l| l.generation == self.g && l.target == id);
+                result["ownership"] = match owner {
+                    Some(l) if l.task == task => {
+                        result["lease_id"] = json!(l.id);
+                        json!("mine")
+                    }
+                    Some(_) => json!("other_task"),
+                    None => json!("unmanaged"),
+                };
+            }
+        }
+        Ok(result)
+    }
     pub(super) async fn wait_event(
         &self,
         p: &Page,
@@ -19,7 +53,6 @@ impl Live {
         let event = req(a, "event")?;
         let goal = a["url_contains"].as_str().unwrap_or_default();
         match event {
-            "popup_opened" | "target_closed" => self.link.lifecycle(&p.id, a).await,
             "selector_visible" | "dom_stable" => {
                 let selector = a["selector"].as_str().or_else(|| a["ref"].as_str());
                 ensure!(

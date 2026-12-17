@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone)]
 enum Rule {
     Accept(String),
+    AcceptBeforeUnload,
     Defer,
 }
 #[derive(Default, Clone)]
@@ -23,7 +24,9 @@ impl Policy {
                 v.as_object().is_some_and(|o| o.len() == 1),
                 "INVALID_DIALOG_POLICY"
             );
-            if v["mode"] == "defer" {
+            if v["mode"] == "accept_beforeunload" {
+                Some(Rule::AcceptBeforeUnload)
+            } else if v["mode"] == "defer" {
                 Some(Rule::Defer)
             } else {
                 let s = v["accept_confirm_contains"]
@@ -54,6 +57,7 @@ impl Policy {
             .map(|(_, r)| r);
         match (kind, rule) {
             ("alert", _) => "accepted",
+            ("beforeunload", Some(Rule::AcceptBeforeUnload)) => "accepted",
             ("confirm", Some(Rule::Accept(fragment))) if message.contains(&fragment) => "accepted",
             ("confirm" | "prompt", Some(Rule::Defer)) => "deferred",
             _ => "dismissed",
@@ -209,6 +213,26 @@ mod tests {
             );
             assert!(page.dialog_pending);
         }
+    }
+    #[test]
+    fn beforeunload_is_one_shot_and_session_scoped() -> Result<()> {
+        let p = Policy::default();
+        let args = json!({"dialog_policy":{"mode":"accept_beforeunload"}});
+        for (sid, kind, outcome) in [
+            ("a", "beforeunload", "accepted"),
+            ("b", "beforeunload", "dismissed"),
+            ("a", "confirm", "dismissed"),
+            ("a", "prompt", "dismissed"),
+        ] {
+            let _arm = p.arm("a", &args)?;
+            assert_eq!(p.handle(sid, kind, "leave"), outcome);
+            assert_eq!(p.handle("a", "beforeunload", "leave"), "dismissed");
+        }
+        {
+            let _unused = p.arm("a", &args)?;
+        }
+        assert_eq!(p.handle("a", "beforeunload", "leave"), "dismissed");
+        Ok(())
     }
     #[test]
     fn confirm_is_scoped_and_consumed() -> Result<()> {

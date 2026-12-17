@@ -102,6 +102,7 @@ struct Live {
     pid: u32,
     g: i64,
     leases: watch::Sender<BTreeMap<String, Lease>>,
+    adopting: Mutex<()>,
     parking: Mutex<()>,
     closing_ids: watch::Sender<std::collections::HashSet<String>>,
     first_window: Mutex<()>,
@@ -126,6 +127,12 @@ impl Hub {
                 reason: watch::channel("NOT_ATTACHED").0,
             })
         }))
+    }
+    pub async fn sync_active(&self, db: &Db) -> Result<()> {
+        if let Some(s) = self.active() {
+            s.sync_children(db).await?;
+        }
+        Ok(())
     }
     pub fn status(&self) -> Value {
         if let Some(s) = self.active() {
@@ -213,6 +220,7 @@ impl Hub {
             pid: identity.id,
             g,
             leases: watch::channel(leases).0,
+            adopting: Mutex::new(()),
             parking: Mutex::new(()),
             first_window: Mutex::new(()),
             closing_ids: watch::channel(Default::default()).0,
@@ -352,7 +360,7 @@ impl Hub {
         if let Some(live) = self.active() {
             return Ok(Some(live));
         }
-        if db.lock().await.summary(task).await?["clean_ephemeral"] == 0 {
+        if db.lock().await.summary(task).await?["active"] == 0 {
             return Ok(None);
         }
         let _guard = self.start.lock().await;
@@ -373,6 +381,10 @@ impl Hub {
     }
     pub async fn call(self: &Arc<Self>, task: &str, op: &str, a: &Value) -> Result<Value> {
         let db = self.db.upgrade().context("DRAINING")?;
+        ensure!(
+            neo_protocol::allows_dialog_policy(op, a),
+            "INVALID_DIALOG_POLICY"
+        );
         if op == "cleanup" {
             let mut closed = 0;
             let active = self.cleanup_live(&db, task).await?;
@@ -402,10 +414,6 @@ impl Hub {
             }
             return Ok(v);
         }
-        ensure!(
-            a.get("dialog_policy").is_none() || matches!(op, "act" | "navigate"),
-            "INVALID_DIALOG_POLICY"
-        );
         if op == "capture" {
             let request = actions::Capture::prepare(a).await?;
             return self.live().await?.capture(a, request).await;
@@ -416,9 +424,14 @@ impl Hub {
         }
         if op == "tabs" {
             match req(a, "action")? {
-                "list" => return s.list(task, a),
+                "list" => {
+                    s.sync_children(&db).await?;
+                    return s.list(task, a);
+                }
                 "open" => return s.open(&db, task, a).await,
-                "close" => {}
+                "close" => {
+                    s.sync_children(&db).await?;
+                }
                 _ => bail!("INVALID_PARAMS"),
             }
         }
@@ -437,7 +450,7 @@ impl Live {
        let l=by_target.get(id.as_str());
        let owner=match l{Some(l) if l.task==task=>"mine",Some(_)=>"other_task",None=>"unmanaged"};
        if scope=="mine"&&owner!="mine"{return None}
-       let mut row=json!({"opener_id":p.opener_id,"session_state":format!("{:?}",p.state).to_ascii_lowercase(),"last_dialog":p.last_dialog,"target_id":id,"ownership":owner,"lease_id":l.map(|v|&v.id),"url":p.url,"label":null,"work_key":null});
+       let mut row=json!({"opener_id":p.opener_id,"session_state":format!("{:?}",p.state).to_ascii_lowercase(),"last_dialog":p.last_dialog,"target_id":id,"ownership":owner,"lease_id":l.filter(|v|v.task==task).map(|v|&v.id),"url":p.url,"label":null,"work_key":null});
        if let Some(l)=l && owner=="mine"{
          row["label"]=json!(l.label);row["work_key"]=json!(l.work);row["tier"]=json!(l.tier);row["dirty"]=json!(l.dirty);
        }
@@ -601,7 +614,7 @@ impl Live {
             if op == "wait_event"
                 && matches!(a["event"].as_str(), Some("popup_opened" | "target_closed"))
             {
-                return self.link.lifecycle(&target, a).await;
+                return self.lifecycle(db, task, &target, a).await;
             }
             let p = self
                 .link
@@ -658,7 +671,11 @@ impl Live {
                         "SUBMISSION_PRESERVED"
                     );
                 }
-                self.close(db, &l, &page).await
+                if op == "cleanup" {
+                    self.close(db, &l, &page, &json!({})).await
+                } else {
+                    self.close(db, &l, &page, a).await
+                }
             }
             "run_plan" => self.plan(db, &l, &page, a).await,
             "navigate" => self.navigate(db, &l, &page, a).await,
