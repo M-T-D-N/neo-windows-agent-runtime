@@ -32,11 +32,6 @@ impl Live {
                 m.remove(&l.id);
             }
         });
-        self.labels.send_modify(|m| {
-            for l in &missing {
-                m.remove(&l.id);
-            }
-        });
         Ok(())
     }
 }

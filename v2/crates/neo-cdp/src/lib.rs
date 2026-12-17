@@ -102,7 +102,6 @@ struct Live {
     pid: u32,
     g: i64,
     leases: watch::Sender<BTreeMap<String, Lease>>,
-    labels: watch::Sender<BTreeMap<String, String>>,
     parking: Mutex<()>,
     closing_ids: watch::Sender<std::collections::HashSet<String>>,
     first_window: Mutex<()>,
@@ -214,7 +213,6 @@ impl Hub {
             pid: identity.id,
             g,
             leases: watch::channel(leases).0,
-            labels: watch::channel(BTreeMap::new()).0,
             parking: Mutex::new(()),
             first_window: Mutex::new(()),
             closing_ids: watch::channel(Default::default()).0,
@@ -246,7 +244,7 @@ impl Hub {
                 let Some(h) = weak.upgrade() else { break };
                 h.reason.send_replace("DISCONNECTED");
                 let mut next = None;
-                for delay in [300, 600, 1200, 2000] {
+                for delay in [300, 600, 1200, 2000, 3000, 5000] {
                     sleep(Duration::from_millis(delay)).await;
                     let _gate = h.start.lock().await;
                     if h.active().is_some() {
@@ -429,7 +427,6 @@ impl Live {
         ensure!(matches!(scope, "all" | "mine"), "INVALID_PARAMS");
         let started = Instant::now();
         let t = self.link.tree.borrow();
-        let labels = self.labels.borrow();
         let leases = self.leases.borrow();
         let by_target: BTreeMap<_, _> = leases.values().map(|l| (l.target.as_str(), l)).collect();
         let rows=t.iter().filter(|(_,p)|p.kind=="page").filter_map(|(id,p)| {
@@ -438,7 +435,7 @@ impl Live {
        if scope=="mine"&&owner!="mine"{return None}
        let mut row=json!({"opener_id":p.opener_id,"session_state":format!("{:?}",p.state).to_ascii_lowercase(),"last_dialog":p.last_dialog,"target_id":id,"ownership":owner,"lease_id":l.map(|v|&v.id),"url":p.url,"label":null,"work_key":null});
        if let Some(l)=l && owner=="mine"{
-         row["label"]=json!(labels.get(&l.id));row["work_key"]=json!(l.work);row["tier"]=json!(l.tier);row["dirty"]=json!(l.dirty);
+         row["label"]=json!(l.label);row["work_key"]=json!(l.work);row["tier"]=json!(l.tier);row["dirty"]=json!(l.dirty);
        }
        Some(row)
     }).collect::<Vec<_>>();
@@ -471,6 +468,15 @@ impl Live {
     async fn open(&self, db: &Db, task: &str, a: &Value) -> Result<Value> {
         let raw = a["url"].as_str().unwrap_or("about:blank");
         valid_url(raw)?;
+        let label = a
+            .get("label")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| neo_store::valid_label(s))
+                    .map(str::to_owned)
+                    .context("INVALID_LABEL")
+            })
+            .transpose()?;
         let work = a["work_key"].as_str().map(String::from);
         let tier = a["tier"].as_str().unwrap_or("ephemeral");
         ensure!(matches!(tier, "ephemeral" | "durable"), "INVALID_PARAMS");
@@ -503,6 +509,7 @@ impl Live {
             task: task.to_owned(),
             tier: tier.into(),
             work,
+            label,
             target: target.clone(),
             generation: self.g,
             url: "about:blank".into(),
@@ -516,23 +523,44 @@ impl Live {
                 .await?;
             bail!("CONFLICT")
         }
-        self.labels.send_modify(|m| {
-            if let Some(v) = a["label"].as_str() {
-                m.insert(id.clone(), v.into());
+        // Publish only after navigation succeeds. Concurrent callers cannot reuse
+        // or edit a target while it is still eligible for rollback.
+        let mut l = l;
+        if raw != "about:blank" {
+            let initial = async {
+                let p = self.link.ready(&target).await?;
+                let _gate = p.gate.write().await;
+                let result = self
+                    .navigate(db, &l, &p, &json!({"url":raw,"action":"goto"}))
+                    .await?;
+                ensure!(result["navigated"] == true, "NAVIGATION_FAILED");
+                Ok::<_, anyhow::Error>(req(&result, "final_url")?.to_owned())
             }
-        });
+            .await;
+            match initial {
+                Ok(url) => l.url = url,
+                Err(err) => {
+                    let close = self
+                        .link
+                        .send("", "Target.closeTarget", json!({"targetId":target}))
+                        .await;
+                    if !close.is_ok_and(|v| v["success"] == true)
+                        && self.link.tree.borrow().contains_key(&target)
+                    {
+                        eprintln!("initial navigation rollback: target closure unconfirmed");
+                    }
+                    db.lock()
+                        .await
+                        .expire_missing(self.g, std::slice::from_ref(&l))
+                        .await
+                        .context("OPEN_ROLLBACK")?;
+                    return Err(err);
+                }
+            }
+        }
         self.leases.send_modify(|m| {
             m.insert(id.clone(), l);
         });
-        if raw != "about:blank" {
-            self.invoke(
-                db,
-                task,
-                "navigate",
-                &json!({"lease_id":id,"url":raw,"action":"goto"}),
-            )
-            .await?;
-        }
         Ok(json!({"lease_id":id,"target_id":target,"browser_generation":self.g,"reused":false}))
     }
     async fn mark(&self, db: &Db, l: &Lease, url: &str, dirty: &str) -> Result<()> {
@@ -585,12 +613,12 @@ impl Live {
                 let root = self.link.ready(&target).await?;
                 return self.observe(&root, task, op, a).await;
             }
-            let _guard = p.gate.read().await;
             if op == "wait_event" {
                 let root = self.link.ready(&target).await?;
                 let page = self.frame(&root, a).await?;
                 return self.wait_event(&page, a, None).await;
             }
+            let _guard = p.gate.read().await;
             let root = self.link.ready(&target).await?;
             ensure!(root.kind == "page", "TARGET_NOT_FOUND");
             return self.observe(&root, task, op, a).await;
@@ -599,6 +627,7 @@ impl Live {
         let id = req(a, "lease_id")?;
         let prior = self.owner(id, task)?;
         if op == "navigate" && a["action"] == "reload" {
+            let dom = actions::wait_for_dom(a)?;
             let crashed = self
                 .link
                 .tree
@@ -609,9 +638,9 @@ impl Live {
             if let Some(p) = crashed {
                 let _guard = p.gate.write().await;
                 let lease = self.owner(id, task)?;
-                let after = self.link.reload_crashed(&p).await?;
+                let after = self.link.reload_crashed(&p, dom).await?;
                 self.mark(db, &lease, &after.url, &lease.dirty).await?;
-                return Ok(json!({"navigated":true,"recovered":true}));
+                return Ok(json!({"navigated":true,"recovered":true,"final_url":after.url}));
             }
         }
         let p = self.link.ready(&prior.target).await?;
@@ -691,6 +720,7 @@ mod tests {
                 id: format!("L-{i}"),
                 task: "task".into(),
                 tier: "ephemeral".into(),
+                label: None,
                 work: None,
                 target: format!("T{i}"),
                 generation: 1,

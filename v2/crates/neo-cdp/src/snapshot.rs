@@ -86,7 +86,7 @@ fn compact(p: &Page, ax: &Value, dom: &Value, ax_bytes: usize) -> Result<Value> 
     let text = req(dom, "text")?.chars().take(24000).collect::<String>();
     let v = wrap(
         p,
-        json!({"mode":"compact","ax":landmarks,"text":text,"elements":elements,"ax_bytes":ax_bytes,"truncated":true}),
+        json!({"mode":"compact","frames":dom["frames"],"ax":landmarks,"text":text,"elements":elements,"ax_bytes":ax_bytes,"truncated":true}),
     );
     ensure!(serde_json::to_vec(&v)?.len() < SNAP_LIMIT, "BYTE_BUDGET");
     Ok(v)
@@ -125,11 +125,16 @@ impl Live {
         self.link
             .send(&p.session, "Accessibility.enable", json!({}))
             .await?;
-        let (ax, mut dom) = tokio::try_join!(
-            self.link
-                .send(&p.session, "Accessibility.getFullAXTree", json!({})),
-            self.js(p, "snapshot", a)
+        let (ax, mut dom, frames) = tokio::try_join!(
+            self.link.send(
+                &p.session,
+                "Accessibility.getFullAXTree",
+                json!({"frameId":p.frame_id()})
+            ),
+            self.js(p, "snapshot", a),
+            self.frame_summary(p)
         )?;
+        dom["frames"] = frames;
         ensure!(self.document(p).await? == before, "DOCUMENT_CHANGED");
         let ax_bytes = serde_json::to_vec(&ax)?.len();
         if a["compact"] == true || (mode == "full" && ax_bytes >= SNAP_LIMIT) {
@@ -191,6 +196,10 @@ impl Live {
             let id = format!("ref:{}", req(e, "ref")?);
             nodes.insert(id.clone(), json!({"id":id,"element":e}));
         }
+        for f in dom["frames"].as_array().context("INVALID_FRAME_TREE")? {
+            let id = format!("frame:{}", f["index"]);
+            nodes.insert(id.clone(), json!({"id":id,"frame":f}));
+        }
         let mut occurrences = BTreeMap::new();
         let mut previous = None;
         for line in req(&dom, "text")?.lines() {
@@ -202,10 +211,17 @@ impl Live {
             previous = Some(id);
         }
         let mut cache = p.cache.lock().await;
+        let scope = if p.parents.is_empty() {
+            task.to_owned()
+        } else {
+            format!("{task}:{}", p.frame_id())
+        };
+        let task = scope.as_str();
         let used = touch(&mut cache, task);
         let old = cache.entry(task.to_owned()).or_default();
         let loader = format!("{}:{}", p.session, before.1);
-        let (delta, hashes) = build_delta(old, &nodes);
+        let (mut delta, hashes) = build_delta(old, &nodes);
+        delta["frames"] = dom["frames"].clone();
         let result = if mode == "diff" && old.loader == loader {
             delta
         } else {

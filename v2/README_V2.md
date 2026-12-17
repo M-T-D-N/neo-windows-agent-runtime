@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.0.5
+# Neo Windows Agent Runtime 2.1.0
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -10,13 +10,24 @@ Get-Content -LiteralPath $cfg
 ./open-neo.ps1 -Config $cfg -Check
 ```
 
-For an explicit user window, run `./open-neo.ps1 -Config $cfg`. It checks the signer and dedicated profile and asks Chromium to open a blank tab. Background agents use MCP.
+For an explicit user window, run `./open-neo.ps1 -Config $cfg`. It checks the signer and dedicated profile before restoring or opening a window. Background agents use MCP.
 
 The installer writes one UTF-8 config.toml in the data directory. No host settings are edited. The broker requires a valid Windows trust chain and the listed signer before launch. Optional -BrowserSha256 pins an independently verified digest. Keep profile_dir and state_dir dedicated. Do not reuse any personal or v1 browser profile. Install on a local volume. Optional -CoreOnly exposes the 12 core tools. Omit pipe_name for the current user's default. Additional named pipes use neo-broker- followed by the Windows SID, a hyphen and a unique alphanumeric suffix. Reserve neo-broker-test- names for isolated tests.
 
 Use --config with an absolute file path or set NEO_CONFIG. An explicit file takes precedence. Mixing a file with per-field command-line overrides is rejected. A config file selects profile and state independently of inherited environment defaults. Keep it private to your Windows account. Keep compatibility aliases enabled when using workspace_cleanup for AGY task binding or Codex Stop hooks. The check and finish actions clean up eligible tabs without launching a browser. A standalone hook cannot verify cleanup without a broker. Inspect its warning and the preserved list for unfinished submissions. For inspection alone use inventory. See SKILL_V2.md for host templates.
 
-## Recovery and interaction in 2.0.5
+## Working with 2.1.0
+
+- Send only authorized files with `transfer(action="upload")`. Supply either `path` or a nonempty `paths` array. Use `verify_mode="files"` without an endpoint to check names, byte sizes and count in the input. Selection may trigger an immediate upload. `response` checks HTTP 2xx for an exact `endpoint` or a specific `endpoint_contains`. `image` requires an exact endpoint, HTTP 2xx and positive image width. Omitting the mode with an endpoint selects `image`.
+- For downloads from the page, a popup or an iframe, wait for `download_done` on the initiating tab. Match the URL when possible. Verify the byte count and SHA-256. Treat `file.suggested_filename` as a sanitized suggestion only.
+- Inspect `snapshot.frames` for each child's index, name, sanitized URL and `oopif` flag. Use `frame_path` with a zero-based index, name or URL per level for nested same-origin frames and out-of-process iframes. Check the frame before acting.
+- On React/Vue forms, `fill` uses `beforeinput`, the native value setter, `input` and `change` for text areas and supported inputs including `number` and `date`. Verify application state. Keep passwords, one-time codes, card fields and file inputs out of `fill`.
+- `act` and `run_plan` support `hover`, `dblclick` and `scroll`. Scroll an element, `window` or `document` by `delta_x` or `delta_y`. Pointer actions check the visible center and four quadrants. Stop on `ELEMENT_OBSCURED`. `press` accepts punctuation, combinations such as `Ctrl+/` and F1 through F12.
+- Arm `wait_event` before triggering an action. Other calls on the same tab can proceed. `navigate` tracks the destination through redirects. Use the default `wait_until="load"` or choose `domcontentloaded` and verify the required control when resources stay pending.
+- Failed initial navigation in `tabs(open)` rolls back the new target and lease. SQLite v5 persists `label` across restarts. Back up v4 before upgrading. A v4-only broker cannot open v5. WebSocket checks run every 15 seconds and start recovery after 10 seconds without inbound traffic.
+- For a manual window, `open-neo.ps1` restores an existing visible or minimized browser window for that profile. With no such window it opens one. Cross-version peers require real sibling directories under `agent` named with three numeric version components, the expected executable names, matching Windows user and session, protocol version and state ID. Verify both binaries support this before switching.
+
+## Recovery and interaction
 
 - Use `browser_status` to attach to a verified running browser without starting Chrome. Check `browser_attached`, `reattaching` and `detached_reason`. Detached tabs can reattach independently. Use `navigate` with `action=reload` for a crashed tab only when safe. Authoritative inventory expires missing leases in the current generation and retains dirty history and submission barriers.
 - Input has three stages. Before dispatch, `dispatched=false` means input was withheld. Once dispatch starts, `dispatched=true` prevents replay. Best-effort observation reports `post_state` as `present`, `element_gone`, `navigated`, `target_closed` or `dialog_opened`. Verify the actual outcome separately, including after a readback mismatch or unknown result.

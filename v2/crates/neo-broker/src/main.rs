@@ -340,6 +340,19 @@ async fn router(
         _ => Ok(err(id, -32601, "unknown tool")),
     }
 }
+fn valid_hello(hello: &Value, pid: u32, state_id: &str) -> bool {
+    hello["shim_pid"] == pid && hello["protocol_ver"] == VERSION && hello["state"] == state_id
+}
+#[test]
+fn handshake_binding() {
+    let hello = json!({"shim_pid":12,"protocol_ver":VERSION,"state":"A"});
+    assert!(valid_hello(&hello, 12, "A"));
+    assert!(!valid_hello(&hello, 13, "A"));
+    assert!(!valid_hello(&hello, 12, "B"));
+    let mut wrong = hello;
+    wrong["protocol_ver"] = json!(VERSION + 1);
+    assert!(!valid_hello(&wrong, 12, "A"));
+}
 async fn serve(
     mut p: Pipe,
     db: Db,
@@ -364,10 +377,7 @@ async fn serve(
         Ok((p, pid))
     })
     .await??;
-    ensure!(
-        hello["shim_pid"] == pid && hello["protocol_ver"] == VERSION && hello["state"] == state_id,
-        "peer mismatch"
-    );
+    ensure!(valid_hello(&hello, pid, &state_id), "peer mismatch");
     if admin {
         ensure!(hello["action"] == "drain", "invalid control");
         quit.send_replace(true);
@@ -381,7 +391,7 @@ async fn serve(
     let task = Uuid::parse_str(hello["task_id"].as_str().unwrap_or_default())?.to_string();
     reply(
         &mut p,
-        json!({"protocol_ver":VERSION,"pid":std::process::id()}),
+        json!({"protocol_ver":VERSION,"pid":std::process::id(),"state":state_id}),
     )
     .await?;
     // A single-frame connection is admitted under the spawn mutex before

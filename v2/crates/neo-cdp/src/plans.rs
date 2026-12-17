@@ -25,7 +25,15 @@ impl Live {
                     step.get("dialog_policy").is_none()
                         || matches!(
                             op,
-                            "click" | "fill" | "press" | "type" | "select" | "navigate"
+                            "click"
+                                | "hover"
+                                | "dblclick"
+                                | "scroll"
+                                | "fill"
+                                | "press"
+                                | "type"
+                                | "select"
+                                | "navigate"
                         ),
                     "INVALID_DIALOG_POLICY"
                 );
@@ -44,7 +52,7 @@ impl Live {
                         .send(&p.session, "Page.getFrameTree", json!({}))
                         .await?;
                     ensure!(
-                        url.is_string() && url == &tree["frameTree"]["frame"]["url"],
+                        url.is_string() && url == &p.subtree(&tree)?["frame"]["url"],
                         "ASSERT_URL"
                     );
                 }
@@ -66,6 +74,9 @@ impl Live {
                 if matches!(
                     op,
                     "click"
+                        | "hover"
+                        | "dblclick"
+                        | "scroll"
                         | "upload"
                         | "fill"
                         | "work_submit"
@@ -97,11 +108,12 @@ impl Live {
                         matched
                     }
                     "navigate" => {
-                        ensure!(p.id == root.id, "INVALID_PARAMS");
+                        ensure!(p.frame_id() == root.id, "INVALID_PARAMS");
                         self.navigate(db, &l, &live, step).await?
                     }
                     "read" | "snapshot" => self.observe(&live, &lease.task, op, step).await?,
-                    "fill" | "click" | "upload" | "type" | "press" | "select" => {
+                    "fill" | "click" | "hover" | "dblclick" | "scroll" | "upload" | "type"
+                    | "press" | "select" => {
                         args["kind"] = json!(op);
                         let action = if op == "upload" {
                             args["action"] = json!("upload");

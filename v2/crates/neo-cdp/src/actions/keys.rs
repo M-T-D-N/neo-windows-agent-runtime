@@ -1,7 +1,18 @@
 use super::*;
 pub(super) fn parse(input: &str) -> Result<[Value; 2]> {
-    let mut parts = input.rsplit('+');
-    let name = parts.next().context("INVALID_KEY")?;
+    let (prefix, name) = if input == "+" {
+        ("", "+")
+    } else if let Some(s) = input.strip_suffix("++") {
+        ensure!(!s.is_empty(), "INVALID_KEY");
+        (s, "+")
+    } else {
+        input.rsplit_once('+').unwrap_or(("", input))
+    };
+    ensure!(
+        (!input.starts_with('+') || input == "+") && !prefix.ends_with('+'),
+        "INVALID_KEY"
+    );
+    let parts = prefix.split_terminator('+');
     let mut modifiers = 0;
     for m in parts {
         let bit = match m.to_ascii_lowercase().as_str() {
@@ -26,6 +37,38 @@ pub(super) fn parse(input: &str) -> Result<[Value; 2]> {
                 s.to_ascii_lowercase()
             };
             (key.clone(), format!("{prefix}{}", char::from(c)), c, key)
+        }
+        s if s.starts_with('F') => {
+            let n = s[1..]
+                .parse::<u8>()
+                .ok()
+                .filter(|n| (1..=12).contains(n) && s == format!("F{n}"))
+                .context("INVALID_KEY")?;
+            (s.into(), s.into(), 111 + n, String::new())
+        }
+        s if s.len() == 1 && s.as_bytes()[0].is_ascii_punctuation() => {
+            let (pair, code, vk) = [
+                ("/?", "Slash", 191),
+                ("-_", "Minus", 189),
+                ("=+", "Equal", 187),
+                (".>", "Period", 190),
+                (",<", "Comma", 188),
+                (";:", "Semicolon", 186),
+                ("'\"", "Quote", 222),
+                ("[{", "BracketLeft", 219),
+                ("]}", "BracketRight", 221),
+                ("\\|", "Backslash", 220),
+                ("\x60~", "Backquote", 192),
+            ]
+            .into_iter()
+            .find(|(pair, _, _)| pair.contains(s))
+            .context("INVALID_KEY")?;
+            if pair.ends_with(s) {
+                modifiers |= 8;
+            }
+            let index = usize::from(modifiers & 8 != 0);
+            let key = pair[index..index + 1].to_string();
+            (key.clone(), code.into(), vk, key)
         }
         s => {
             let vk = match s {
@@ -99,6 +142,18 @@ mod tests {
             assert_eq!(parse(k)?[0]["modifiers"], m)
         }
         assert_eq!(parse(" ")?[0]["text"], " ");
+        for symbol in r##"/?-_=+.,;:'"[]\~"##.chars() {
+            assert_eq!(parse(&symbol.to_string())?[0]["key"], symbol.to_string());
+        }
+        assert_eq!(parse("Ctrl+/")?[0]["modifiers"], 2);
+        assert_eq!(parse("Shift+?")?[0]["key"], "?");
+        assert_eq!(parse("Ctrl++")?[0]["modifiers"], 10);
+        for n in 1..=12 {
+            assert_eq!(
+                parse(&format!("F{n}"))?[0]["windowsVirtualKeyCode"],
+                111 + n
+            );
+        }
         for bad in ["", "Ctrl+", "Ctrl+Control+a", "Win+X", "aa", "F555"] {
             assert!(parse(bad).is_err());
         }

@@ -7,7 +7,7 @@ impl Live {
     pub(super) async fn query(&self, p: &Page, input: &Value, secs: u64) -> Result<Value> {
         self.evaluate_frame(
             p,
-            Some(&p.id),
+            Some(p.frame_id()),
             format!("({})({input})", include_str!("query.js")),
             false,
             secs,
@@ -19,9 +19,9 @@ impl Live {
             .link
             .send(&p.session, "Page.getFrameTree", json!({}))
             .await?;
-        let f = &v["frameTree"]["frame"];
+        let f = &p.subtree(&v)?["frame"];
         ensure!(
-            req(f, "id")? == p.id
+            req(f, "id")? == p.frame_id()
                 && self
                     .link
                     .tree
@@ -31,7 +31,7 @@ impl Live {
             "DOCUMENT_CHANGED"
         );
         Ok((
-            p.id.clone(),
+            p.frame_id().into(),
             req(f, "loaderId")?.into(),
             req(f, "securityOrigin")?.into(),
         ))

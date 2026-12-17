@@ -12,6 +12,8 @@ impl Live {
         a: &Value,
         since: Option<u64>,
     ) -> Result<Value> {
+        // p is the initial snapshot, including the session and event cursors.
+        // Observers must never hold the writer gate while awaiting a match.
         let ms = a["timeout_ms"].as_u64().unwrap_or(5000);
         ensure!((1..=30000).contains(&ms), "INVALID_TIMEOUT");
         let event = req(a, "event")?;
@@ -42,7 +44,7 @@ impl Live {
                             .filter(|v| v.session == p.session)?
                             .responses
                             .iter()
-                            .find(|(i, u, s)| {
+                            .find(|(i, u, s, ..)| {
                                 *i > start && u.contains(goal) && (lo..=hi).contains(s)
                             })
                             .map(|v| v.2)
@@ -55,13 +57,16 @@ impl Live {
                 }
             }
             "download_done" => {
+                let cursor = a["since_seq"]
+                    .as_u64()
+                    .unwrap_or_else(|| p.download_cursor.load(std::sync::atomic::Ordering::SeqCst));
                 let cap = a["max_bytes"].as_u64().unwrap_or(MAX_DOWNLOAD);
                 ensure!((1..=MAX_DOWNLOAD).contains(&cap), "INVALID_LIMIT");
                 let result = self
                     .link
                     .wait_session(p, ms, |tree| {
                         let current = tree.get(&p.id).filter(|x| x.session == p.session)?;
-                        terminal(current, p.download_seq, goal)
+                        terminal(current, cursor, goal, p.frame_id())
                     })
                     .await;
                 let d = match result {
@@ -69,6 +74,8 @@ impl Live {
                     Err(e) if e.is::<tokio::time::error::Elapsed>() => return Ok(timeout_result()),
                     Err(e) => return Err(e),
                 };
+                p.download_cursor
+                    .fetch_max(d.seq, std::sync::atomic::Ordering::SeqCst);
                 let guid = d.guid;
                 ensure!(
                     Uuid::parse_str(&guid)?.to_string() == guid,
@@ -77,8 +84,9 @@ impl Live {
                 let path = self.downloads.join(guid);
                 let expected = d.bytes.context("DOWNLOAD_SIZE_UNKNOWN")?;
                 ensure!(expected <= cap, "DOWNLOAD_TOO_LARGE");
-                let proof =
+                let mut proof =
                     tokio::task::spawn_blocking(move || file_proof(&path, expected, cap)).await??;
+                proof["suggested_filename"] = json!(d.suggested_filename);
                 Ok(json!({"matched":true,"timed_out":false,"seq":d.seq,"file":wrap(p,proof)}))
             }
             _ => bail!("INVALID_EVENT"),
@@ -86,6 +94,7 @@ impl Live {
     }
     pub(super) async fn download(&self, p: &Page, a: &Value, sent: &wire::Sent) -> Result<Value> {
         let mut request = a.clone();
+        request["since_seq"] = json!(p.download_seq);
         request["event"] = json!("download_done");
         request["kind"] = json!("click");
         req(a, "ref")?;
@@ -139,7 +148,12 @@ fn file_proof(path: &std::path::Path, expected: u64, cap: u64) -> Result<Value> 
     Ok(json!({"path":path,"bytes":bytes,"sha256":format!("{:x}",hash.finalize())}))
 }
 
-fn terminal(current: &Page, cursor: u64, goal: &str) -> Option<Result<wire::Download>> {
+fn terminal(
+    current: &Page,
+    cursor: u64,
+    goal: &str,
+    frame: &str,
+) -> Option<Result<wire::Download>> {
     if current
         .downloads
         .first()
@@ -149,6 +163,7 @@ fn terminal(current: &Page, cursor: u64, goal: &str) -> Option<Result<wire::Down
     }
     let d = current.downloads.iter().find(|d| {
         d.seq > cursor
+            && d.owners.iter().any(|o| o == frame)
             && d.url.contains(goal)
             && matches!(d.state.as_str(), "canceled" | "completed")
     })?;
@@ -168,6 +183,8 @@ mod tests {
             p.downloads.push(wire::Download {
                 seq,
                 guid: seq.to_string(),
+                owners: vec!["a".into()],
+                suggested_filename: String::new(),
                 url: "demo".into(),
                 state: "completed".into(),
                 bytes: Some(1),
@@ -176,8 +193,8 @@ mod tests {
                 p.downloads.remove(0);
             }
         }
-        assert!(terminal(&p, 110, "demo").is_none());
-        assert!(terminal(&p, 1, "demo").is_some_and(|x| x.is_err()));
-        assert!(terminal(&p, 109, "demo").is_some_and(|x| x.is_ok_and(|d| d.seq == 110)));
+        assert!(terminal(&p, 110, "demo", "a").is_none());
+        assert!(terminal(&p, 1, "demo", "a").is_some_and(|x| x.is_err()));
+        assert!(terminal(&p, 109, "demo", "a").is_some_and(|x| x.is_ok_and(|d| d.seq == 110)));
     }
 }

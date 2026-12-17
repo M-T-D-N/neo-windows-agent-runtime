@@ -53,6 +53,12 @@ async a=>{
  }
  let root=document,e;
  const fail=error=>({ok:false,not_clicked:true,error});
+ const scroll=el=>{
+   el.scrollBy({left:a.delta_x,top:a.delta_y,behavior:'instant'});
+   return {ok:true,scroll_x:el.scrollLeft,scroll_y:el.scrollTop,scroll_height:el.scrollHeight,client_height:el.clientHeight};
+ };
+ if(a.op==='act'&&a.kind==='scroll'&&['window','document'].includes(a.ref))
+    return scroll(document.scrollingElement);
  for(const part of a.ref.split('>>>')){
     if(!root)return fail('ELEMENT_NOT_FOUND');
     let matches;
@@ -65,18 +71,34 @@ async a=>{
  if(a.op==='uploadKind')return e.matches('input[type=file i]')?'input':e.matches('button,[role=button],label,a')?'button':null;
  if(e.matches('input[type=file i]'))return fail('SENSITIVE_ELEMENT');
  if(a.op!=='check' && e.closest(':disabled,[aria-disabled="true" i],[inert]'))return fail('ELEMENT_DISABLED');
+ if(a.op==='act'&&a.kind==='scroll')return scroll(e);
  if(a.op==='point'||a.op==='confirm'){
     if(a.op==='point')e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
     const r=e.getBoundingClientRect(), style=getComputedStyle(e);
     if(style.visibility!=='visible'||style.display==='none'||style.pointerEvents==='none'||!e.isConnected)return fail('ELEMENT_HIDDEN');
-    const x=(Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
-    const y=(Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
-    const outside=r.right<=0||r.bottom<=0||r.left>=innerWidth||r.top>=innerHeight;
-    if(a.op==='confirm'&&(globalThis.__neoPoint?.node!==e||globalThis.__neoPoint.x!==x||globalThis.__neoPoint.y!==y||outside||!r.width||!r.height))return fail('ELEMENT_CHANGED');
-    if(!r.width||!r.height||outside)return fail('ELEMENT_HIDDEN');
-    const hit=e.getRootNode().elementFromPoint(x,y);
-    if(!hit||!e.contains(hit))return fail('ELEMENT_OBSCURED');
-    globalThis.__neoPoint=a.op==='point'?{node:e,x,y}:null;
+    let l=Math.max(0,r.left),t=Math.max(0,r.top),right=Math.min(innerWidth,r.right),bottom=Math.min(innerHeight,r.bottom);
+    for(let n=e.parentElement;n;n=n.parentElement){
+      const s=getComputedStyle(n),b=n.getBoundingClientRect();
+      if(s.overflowX!=='visible'){l=Math.max(l,b.left+n.clientLeft);right=Math.min(right,b.left+n.clientLeft+n.clientWidth)}
+      if(s.overflowY!=='visible'){t=Math.max(t,b.top+n.clientTop);bottom=Math.min(bottom,b.top+n.clientTop+n.clientHeight)}
+    }
+    if(right<=l||bottom<=t)return fail('ELEMENT_HIDDEN');
+    const root=e.getRootNode();
+    const hitAt=(x,y)=>{
+      const hit=root.elementFromPoint(x,y);
+      return hit&&(e.contains(hit)||hit.closest('label')?.control===e);
+    };
+    const saved=globalThis.__neoPoint;
+    const choices=[[.5,.5],[.25,.25],[.75,.25],[.25,.75],[.75,.75]];
+    let x,y;
+    if(a.op==='confirm'){
+      if(saved?.node!==e||saved.box.some((v,i)=>v!==[l,t,right,bottom][i]))return fail('ELEMENT_CHANGED');
+      ({x,y}=saved);
+      if(!hitAt(x,y))return fail('ELEMENT_OBSCURED');
+    }else{
+      if(!choices.some(([u,v])=>hitAt(x=l+u*(right-l),y=t+v*(bottom-t))))return fail('ELEMENT_OBSCURED');
+      globalThis.__neoPoint={node:e,x,y,box:[l,t,right,bottom]};
+    }
     return {ok:true,x,y};
  }
  if(a.op==='check'){
@@ -84,15 +106,18 @@ async a=>{
     return {value:redact(raw),counter:a.counter?Number(text(document.querySelector(a.counter))):null};
  }
  // Background fills should never grant transient user activation or focus
- // the window. Use the isolated realm's setter only for plain text controls.
+ // the window. Use the isolated realm's setter for supported native form controls.
  if(a.kind==='fill' && (e instanceof HTMLTextAreaElement ||
-    (e instanceof HTMLInputElement && ['text','search','tel','url','email'].includes(e.type)))){
+    (e instanceof HTMLInputElement && ['text','search','tel','url','email','number','date','time','datetime-local','month','week','range','color'].includes(e.type)))){
    if(e.matches(':disabled')||e.readOnly||!e.getClientRects().length||
       (e.maxLength>=0&&a.value.length>e.maxLength))return {ok:false};
    const before=new InputEvent('beforeinput',{bubbles:true,cancelable:true,composed:true,inputType:'insertReplacementText',data:a.value});
    if(!e.dispatchEvent(before)||!e.isConnected||e.matches(':disabled')||e.readOnly)return {ok:false};
-   e.value=a.value;
+   if(sensitive(e)||e.matches('input[type=file i]'))return fail('SENSITIVE_ELEMENT');
+   const proto=e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+   Object.getOwnPropertyDescriptor(proto,'value').set.call(e,a.value);
    e.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,inputType:'insertReplacementText',data:a.value}));
+   e.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
    return {ok:true,filled:true};
  }
  if(a.kind==='click')e.click();

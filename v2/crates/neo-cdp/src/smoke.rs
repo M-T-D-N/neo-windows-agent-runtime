@@ -80,6 +80,39 @@ pub async fn smoke(base: &Path) -> Result<()> {
             .await?;
         #[cfg(all(test, feature = "lifecycle-fixture"))]
         popup_actions(&live, &recovered).await?;
+        #[cfg(all(test, feature = "lifecycle-fixture"))]
+        let live = if std::env::var_os("NEO_KEEPALIVE_TRIAL").is_some() {
+            h.publish(live.clone()).await;
+            live.link
+                .silence
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let start = Instant::now();
+            let mut lost = live.link.lost.clone();
+            timeout(Duration::from_secs(27), lost.wait_for(|v| *v)).await??;
+            let dead = start.elapsed().as_millis();
+            let fresh = timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Some(s) = h.active()
+                        && !Arc::ptr_eq(&live, &s)
+                    {
+                        break s;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            ensure!(
+                fresh.pid == pid
+                    && fresh.g == live.g
+                    && fresh.owner(req(&v, "lease_id")?, &task)?.target == id,
+                "reattach"
+            );
+            fresh.link.ready(id).await?;
+            println!("KEEPALIVE_OK {dead} {}", start.elapsed().as_millis());
+            fresh
+        } else {
+            live
+        };
         let close = live
             .invoke(
                 &db,

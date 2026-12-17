@@ -1,3 +1,4 @@
+pub(crate) mod frames;
 mod interaction;
 mod keys;
 use super::*;
@@ -35,6 +36,31 @@ pub(super) fn wrap_json(p: &Page, data: &str) -> Value {
         .unwrap_or_else(|_| "null".into());
     json!({"nonce":n,"frame":format!("[UNTRUSTED_PAGE_CONTENT nonce={n} origin={origin}]\n{data}\n[/UNTRUSTED_PAGE_CONTENT nonce={n}]")})
 }
+pub(super) fn wait_for_dom(a: &Value) -> Result<bool> {
+    let dom = match a.get("wait_until") {
+        None => false,
+        Some(v) if v == "load" => false,
+        Some(v) if v == "domcontentloaded" => true,
+        _ => bail!("INVALID_PARAMS"),
+    };
+    Ok(dom)
+}
+fn upload_files(paths: Vec<Value>) -> Result<(Vec<String>, Value)> {
+    let mut files = vec![];
+    let mut expected = vec![];
+    for raw in paths {
+        let path = std::path::Path::new(raw.as_str().context("INVALID_PATH")?).canonicalize()?;
+        ensure!(path.is_file(), "MISSING_FILE");
+        let file = path.to_str().context("INVALID_PATH")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("INVALID_PATH")?;
+        files.push(file.trim_start_matches(r"\\?\").to_owned());
+        expected.push(json!({"name":name,"bytes":path.metadata()?.len()}));
+    }
+    Ok((files, Value::Array(expected)))
+}
 fn norm(s: &str) -> String {
     s.replace('\u{a0}', " ")
         .replace('\u{200b}', "")
@@ -57,15 +83,16 @@ impl Live {
             .await
     }
     async fn world(&self, p: &Page, frame: Option<&str>) -> Result<u64> {
-        let frame = if let Some(id) = frame {
-            id.to_owned()
-        } else {
-            let r = self
-                .link
-                .send(&p.session, "Page.getFrameTree", json!({}))
-                .await?;
-            req(&r["frameTree"]["frame"], "id")?.to_owned()
-        };
+        let frame =
+            if let Some(id) = frame.or_else(|| (!p.parents.is_empty()).then(|| p.frame_id())) {
+                id.to_owned()
+            } else {
+                let r = self
+                    .link
+                    .send(&p.session, "Page.getFrameTree", json!({}))
+                    .await?;
+                req(&r["frameTree"]["frame"], "id")?.to_owned()
+            };
         let world = self
             .link
             .send(
@@ -96,7 +123,7 @@ impl Live {
         self.js_in(p, context, op, a).await
     }
     async fn js_in(&self, p: &Page, context: u64, op: &str, a: &Value) -> Result<Value> {
-        let params = json!({"op":op,"ref":a["ref"],"value":a["value"],"kind":a["kind"],"counter":a["counter"],"images":a["images"]});
+        let params = json!({"op":op,"ref":a["ref"],"value":a["value"],"kind":a["kind"],"counter":a["counter"],"images":a["images"],"delta_x":a["delta_x"],"delta_y":a["delta_y"]});
         self.in_world(
             p,
             context,
@@ -171,9 +198,6 @@ impl Live {
         self.leases.send_modify(|m| {
             m.remove(&l.id);
         });
-        self.labels.send_modify(|m| {
-            m.remove(&l.id);
-        });
         Ok(json!({"closed":true,"parked":last}))
     }
     pub(super) async fn navigate(&self, db: &Db, l: &Lease, p: &Page, a: &Value) -> Result<Value> {
@@ -196,6 +220,7 @@ impl Live {
         Ok(r)
     }
     async fn navigate_inner(&self, db: &Db, l: &Lease, p: &Page, a: &Value) -> Result<Value> {
+        let dom = wait_for_dom(a)?;
         let (op, params) = match req(a, "action")? {
             "reload" => ("Page.reload", json!({})),
             "goto" => {
@@ -215,86 +240,8 @@ impl Live {
             .await?;
         let p = &self.link.ready(&l.target).await?;
         let _arm = p.policy.arm(&p.session, a)?;
-        let reply = self.link.send(&p.session, op, params).await;
-        if let Err(e) = &reply
-            && matches!(
-                e.to_string().as_str(),
-                "TARGET_CLOSED"
-                    | "TARGET_CRASHED"
-                    | "SESSION_DETACHED"
-                    | "FRAME_DETACHED"
-                    | "CONTEXT_DESTROYED"
-            )
-        {
-            bail!("{}", e);
-        }
-        let loader = reply.as_ref().ok().and_then(|v| v["loaderId"].as_str());
-        let same_doc = op == "Page.navigate"
-            && reply
-                .as_ref()
-                .is_ok_and(|r| loader.is_none() && r.get("errorText").is_none());
-        if same_doc {
-            // Query the isolated frame, not the redacted URL (it omits fragments).
-            let expected = url::Url::parse(req(a, "url")?)?;
-            let current = self.eval(p, "location.href".into()).await?;
-            if current
-                .as_str()
-                .and_then(|s| url::Url::parse(s).ok())
-                .as_ref()
-                == Some(&expected)
-            {
-                self.mark(db, l, &clean(expected.as_str()), &l.dirty)
-                    .await?;
-                return Ok(json!({"navigated":true,"same_document":true}));
-            }
-        }
-        let after = self
-            .link
-            .wait_session(p, if same_doc { 350 } else { 15000 }, |t| {
-                t.get(&l.target)
-                    .filter(|v| {
-                        v.denied_since(p).is_some()
-                            || if same_doc {
-                                v.same_doc > p.same_doc
-                            } else {
-                                loader.map_or(v.load > p.load, |x| x == v.loader)
-                            }
-                    })
-                    .cloned()
-            })
-            .await;
-        let after = match after {
-            Ok(a) => a,
-            Err(e) if !e.is::<tokio::time::error::Elapsed>() => return Err(e),
-            Err(_) => {
-                let current = self.link.ready(&l.target).await?;
-                let frame = self
-                    .link
-                    .send(&current.session, "Page.getFrameTree", json!({}))
-                    .await?;
-                let complete = self
-                    .eval(&current, "document.readyState==='complete'".into())
-                    .await?
-                    == true;
-                let same = loader.is_some_and(|v| v == frame["frameTree"]["frame"]["loaderId"]);
-                eprintln!(
-                    "navigation probe session_changed={} load={} same_loader={} complete={} reply_ok={}",
-                    current.session != p.session,
-                    current.load,
-                    same,
-                    complete,
-                    reply.is_ok()
-                );
-                ensure!(same && complete, "NAVIGATION_TIMEOUT");
-                current
-            }
-        };
-        if let Some(d) = after.denied_since(p) {
-            return Ok(d);
-        }
-        if reply?.get("errorText").is_some() {
-            // A committed Chromium error document is not the previous page.
-            // Redact it for storage, but never report a successful navigation.
+        let reply = self.link.send(&p.session, op, params).await?;
+        if reply.get("errorText").is_some() {
             let frame = self
                 .link
                 .send(&p.session, "Page.getFrameTree", json!({}))
@@ -303,7 +250,7 @@ impl Live {
             if root["id"] == p.id
                 && root["url"]
                     .as_str()
-                    .is_some_and(|url| url.starts_with("chrome-error://"))
+                    .is_some_and(|u| u.starts_with("chrome-error://"))
             {
                 self.mark(db, l, "about:blank", &l.dirty)
                     .await
@@ -311,59 +258,103 @@ impl Live {
             }
             bail!("NAVIGATION_FAILED");
         }
+        let same_doc = op == "Page.navigate" && reply.get("loaderId").is_none();
         if same_doc {
-            let current = self.eval(&after, "location.href".into()).await?;
-            // Only fragment rewrites are valid after a main-frame same-document event.
-            let mut actual = url::Url::parse(current.as_str().context("NAVIGATION_MISMATCH")?)?;
             let mut expected = url::Url::parse(req(a, "url")?)?;
-            actual.set_fragment(None);
-            expected.set_fragment(None);
-            ensure!(
-                after.session == p.session && after.same_doc > p.same_doc && actual == expected,
-                "NAVIGATION_MISMATCH"
-            );
-            self.mark(db, l, &clean(actual.as_str()), &l.dirty).await?;
-            return Ok(json!({"navigated":true,"same_document":true}));
-        }
-        let url = if after.url.is_empty() || after.url == "about:blank" {
-            clean(req(
-                &self
+            let current = self.eval(p, "location.href".into()).await?;
+            let mut actual = url::Url::parse(current.as_str().context("NAVIGATION_MISMATCH")?)?;
+            if actual != expected {
+                let after = self
                     .link
-                    .send(&p.session, "Page.getFrameTree", json!({}))
-                    .await?["frameTree"]["frame"],
-                "url",
-            )?)
-        } else {
-            after.url
-        };
-        self.mark(db, l, &url, l.dirty.as_str())
-            .await
-            .context("NAVIGATION_LEASE")?;
-        Ok(json!({"navigated":true}))
-    }
-    pub(super) async fn frame(&self, root: &Page, a: &Value) -> Result<Page> {
-        let mut p = root.clone();
-        if let Some(path) = a["frame_path"].as_array() {
-            for step in path {
-                let frame = self
-                    .link
-                    .wait_session(&p, 1500, |m| {
-                        let mut children = m.values().filter(|v| {
-                            v.parent == p.session && v.kind == "iframe" && !v.session.is_empty()
-                        });
-                        if let Some(i) = step.as_u64() {
-                            children.nth(i as usize).cloned()
-                        } else {
-                            children
-                                .find(|c| Some(c.url.as_str()) == step.as_str())
-                                .cloned()
-                        }
+                    .wait_session(p, 350, |t| {
+                        t.get(&p.id)
+                            .filter(|v| v.same_doc > p.same_doc || v.denied_since(p).is_some())
+                            .cloned()
                     })
                     .await?;
-                p = self.link.ready(&frame.id).await?;
+                if let Some(d) = after.denied_since(p) {
+                    return Ok(d);
+                }
+                actual = url::Url::parse(
+                    self.eval(&after, "location.href".into())
+                        .await?
+                        .as_str()
+                        .context("NAVIGATION_MISMATCH")?,
+                )?;
+                actual.set_fragment(None);
+                expected.set_fragment(None);
+                ensure!(actual == expected, "NAVIGATION_MISMATCH");
             }
+            let url = clean(actual.as_str());
+            self.mark(db, l, &url, &l.dirty).await?;
+            return Ok(json!({"navigated":true,"same_document":true,"final_url":url}));
         }
-        Ok(p)
+        // Compare the committed main frame with a fresh isolated-world probe.
+        // A script redirect can replace the loader returned by Page.navigate.
+        let url = timeout(Duration::from_secs(15), async {
+            loop {
+                let q = self
+                    .link
+                    .wait_session(p, 15000, |t| {
+                        t.get(&p.id)
+                            .filter(|q| {
+                                q.denied_since(p).is_some()
+                                    || (q.committed > p.committed
+                                        && if dom {
+                                            q.dom_loaded > q.dom_at_commit
+                                        } else {
+                                            q.load > q.load_at_commit
+                                        })
+                            })
+                            .cloned()
+                    })
+                    .await?;
+                if q.denied_since(p).is_some() {
+                    bail!("NAVIGATION_DENIED")
+                }
+                let state = self.eval(&q, "document.readyState".into()).await;
+                match state {
+                    Ok(v) if v == "complete" || (dom && v == "interactive") => {
+                        let tree = self
+                            .link
+                            .send(&q.session, "Page.getFrameTree", json!({}))
+                            .await?;
+                        let frame = &tree["frameTree"]["frame"];
+                        if frame["id"] == p.id
+                            && frame["loaderId"] == q.document
+                            && !q.document.is_empty()
+                            && self.link.tree.borrow().get(&p.id).is_some_and(|v| {
+                                v.session == q.session && v.navigation == q.navigation
+                            })
+                        {
+                            let raw = req(frame, "url")?;
+                            ensure!(
+                                !raw.starts_with("chrome-error://")
+                                    && frame.get("unreachableUrl").is_none(),
+                                "NAVIGATION_FAILED"
+                            );
+                            return Ok(clean(raw));
+                        }
+                    }
+                    Err(e)
+                        if !matches!(
+                            e.to_string().as_str(),
+                            "CONTEXT_DESTROYED" | "WORLD_MISSING" | "FRAME_DETACHED"
+                        ) =>
+                    {
+                        return Err(e);
+                    }
+                    _ => {}
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("NAVIGATION_TIMEOUT")??;
+        self.mark(db, l, &url, &l.dirty)
+            .await
+            .context("NAVIGATION_LEASE")?;
+        Ok(json!({"navigated":true,"final_url":url}))
     }
     pub(super) async fn observe(
         &self,
@@ -376,6 +367,25 @@ impl Live {
             return self.capture(root, a).await;
         }
         ensure!(matches!(op, "read" | "snapshot"), "INVALID_PARAMS");
+        // A local iframe can switch to an OOPIF between discovery and
+        // createIsolatedWorld. Resolve the path again only for observations.
+        let mut retries = 2;
+        loop {
+            let result = self.observe_once(root, task, op, a).await;
+            let transient = result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.to_string().as_str(),
+                    "FRAME_DETACHED" | "CONTEXT_DESTROYED" | "WORLD_MISSING" | "SESSION_DETACHED"
+                )
+            });
+            if !transient || retries == 0 || a["frame_path"].as_array().is_none_or(Vec::is_empty) {
+                return result;
+            }
+            retries -= 1;
+            sleep(Duration::from_millis(30)).await;
+        }
+    }
+    async fn observe_once(&self, root: &Page, task: &str, op: &str, a: &Value) -> Result<Value> {
         let p = &self.frame(root, a).await?;
         if op == "snapshot" {
             return self.snapshot(p, task, a).await;
@@ -514,18 +524,104 @@ impl Live {
         );
         Ok(())
     }
+    async fn upload_input(&self, p: &Page, a: &Value, sent: &wire::Sent) -> Result<String> {
+        let sid = &p.session;
+        let ctx = self.world(p, None).await?;
+        let object = match self.js_in(p, ctx, "uploadKind", a).await?.as_str() {
+            Some("input") => {
+                let expr = format!(
+                    "({})({})",
+                    include_str!("query.js"),
+                    json!({"op":"file","selector":req(a,"ref")?})
+                );
+                self.link
+                    .send(
+                        sid,
+                        "Runtime.evaluate",
+                        json!({
+                            "expression":expr,"contextId":ctx,"awaitPromise":true
+                        }),
+                    )
+                    .await?["result"]
+                    .take()
+            }
+            Some("button") => {
+                let mut click = a.clone();
+                click["kind"] = json!("click");
+                self.trusted_click(p, &click, sent).await?;
+                let backend = self
+                    .link
+                    .wait_session(p, 15000, |t| {
+                        let q = t.get(&p.id)?;
+                        (q.chooser == p.chooser + 1)
+                            .then_some(q.chosen_node)
+                            .flatten()
+                    })
+                    .await?;
+                self.link
+                    .send(
+                        sid,
+                        "DOM.resolveNode",
+                        json!({
+                            "backendNodeId":backend,"executionContextId":ctx
+                        }),
+                    )
+                    .await?["object"]
+                    .take()
+            }
+            _ => bail!("FILE_INPUT_MISSING"),
+        };
+        Ok(object["objectId"]
+            .as_str()
+            .context("FILE_INPUT_MISSING")?
+            .into())
+    }
+    async fn input_value(&self, p: &Page, obj: &str, js: &str) -> Result<Value> {
+        let result = self
+            .link
+            .send(
+                &p.session,
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":obj,"functionDeclaration":js,"returnByValue":true
+                }),
+            )
+            .await?;
+        ensure!(
+            result.get("exceptionDetails").is_none(),
+            "FILE_INPUT_MISSING"
+        );
+        Ok(result["result"]["value"].clone())
+    }
     async fn upload(&self, p: &Page, a: &Value, sent: &wire::Sent) -> Result<Value> {
         ensure!(a["action"] == "upload", "INVALID_PARAMS");
-        let raw = req(a, "path")?.to_owned();
-        let path = tokio::task::spawn_blocking(move || -> Result<_> {
-            let path = std::path::Path::new(&raw).canonicalize()?;
-            ensure!(path.is_file(), "MISSING_FILE");
-            Ok(path)
-        })
-        .await??;
+        let mode = match a.get("verify_mode") {
+            None => "image",
+            Some(v) => v.as_str().context("INVALID_VERIFY_MODE")?,
+        };
+        let (endpoint, partial) = match (mode, a.get("endpoint"), a.get("endpoint_contains")) {
+            ("files", None, None) => ("", false),
+            ("image" | "response", Some(v), None) => {
+                (v.as_str().context("INVALID_ENDPOINT")?, false)
+            }
+            ("response", None, Some(v)) => (v.as_str().context("INVALID_ENDPOINT")?, true),
+            _ => bail!("INVALID_VERIFY_MODE"),
+        };
+        ensure!(
+            mode == "files" || !endpoint.trim().is_empty(),
+            "INVALID_ENDPOINT"
+        );
+        let paths = match (a.get("path"), a.get("paths")) {
+            (Some(v), None) => vec![v.clone()],
+            (None, Some(v)) => v
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+                .context("INVALID_PATHS")?
+                .clone(),
+            _ => bail!("INVALID_PATHS"),
+        };
+        let (files, expected) = tokio::task::spawn_blocking(move || upload_files(paths)).await??;
         let sid = &p.session;
-        let endpoint = req(a, "endpoint")?;
-        let start = p.responses.last().map_or(0, |r| r.0);
         self.link
             .send(
                 sid,
@@ -533,45 +629,79 @@ impl Live {
                 json!({"enabled":true}),
             )
             .await?;
-        let result=async{
-       let mut node=match self.js(p,"uploadKind",a).await?.as_str(){
-        Some("input")=>{
-          self.link.send(sid,"DOM.getDocument",json!({"depth":1,"pierce":true})).await?;
-          let world=self.link.send(sid,"Page.createIsolatedWorld",json!({"frameId":p.id,"worldName":"neo-v2-isolated"})).await?;
-          let ctx=world["executionContextId"].as_u64().context("WORLD_MISSING")?;
-          let expr=format!("({})({})",include_str!("query.js"),json!({"op":"file","selector":req(a,"ref")?}));
-          let res=self.link.send(sid,"Runtime.evaluate",json!({"expression":expr,"contextId":ctx,"awaitPromise":true})).await?;
-          let obj=req(&res["result"],"objectId")?;
-          let node=self.link.send(sid,"DOM.requestNode",json!({"objectId":obj})).await;
-          self.link.send(sid,"Runtime.releaseObject",json!({"objectId":obj})).await?;
-          json!({"nodeId":node?["nodeId"].as_u64().filter(|v|*v!=0).context("FILE_INPUT_MISSING")?})
-        },
-        Some("button")=>{
-          let mut click=a.clone();click["kind"]=json!("click");
-          self.trusted_click(p,&click,sent).await?;
-          let backend=self.link.wait_session(p,15000,|t|t.values().find(|v|v.session==*sid&&v.chooser==p.chooser+1)?.chosen_node).await?;
-          json!({"backendNodeId":backend})
-        },
-        _=>bail!("FILE_INPUT_MISSING")
-       };
-       let desc=self.link.send(sid,"DOM.describeNode",node.clone()).await?;
-       ensure!(desc["node"]["nodeName"]=="INPUT"&&desc["node"]["attributes"].as_array().is_some_and(|attrs|attrs.as_chunks::<2>().0.iter().any(|kv|kv[0]=="type"&&kv[1].as_str().is_some_and(|s|s.eq_ignore_ascii_case("file")))),"FILE_INPUT_MISSING");
-       node["files"]=json!([path.to_string_lossy().trim_start_matches(r"\\?\")]);
-       self.link.send(sid,"DOM.setFileInputFiles",node).await?;
-       let status=self.response(p,start,endpoint).await?;
-       let image=self.js(p,"image",a).await?;
-       ensure!(image["width"].as_u64().is_some_and(|w|w>0),"IMAGE_MISSING");
-       if let Some(n)=a["image_count"].as_u64(){ensure!(image["count"]==n,"IMAGE_COUNT_MISMATCH")}
-       Ok(wrap(p,json!({"image":image,"http":status})))
-    }.await;
-        self.link
+        let input = self.upload_input(p, a, sent).await;
+        let result=async {
+            let obj=input.as_ref().map_err(|e|anyhow::anyhow!("{e}"))?;
+            let verify=r#"function(){
+                if(!(this instanceof HTMLInputElement) || !this.isConnected || this.ownerDocument!==document ||
+                   this.type!=='file' || this.matches(':disabled') ||
+                   this.closest('[inert],[aria-disabled=true],[autocomplete*="password" i],[autocomplete*="cc-" i],[autocomplete*="one-time-code" i]'))return null;
+                return this.multiple;
+            }"#;
+            let multiple=self.input_value(p,obj,verify).await?.as_bool().context("FILE_INPUT_MISSING")?;
+            ensure!(files.len()==1||multiple,"MULTIPLE_NOT_ALLOWED");
+            let start=self.link.tree.borrow().get(&p.id).context("TARGET_CLOSED")?.sent;
+            self.link.tracked(sid,"DOM.setFileInputFiles",json!({"objectId":obj,"files":files}),15,Some(sent.clone())).await?;
+            if mode=="files" {
+                let actual=self.input_value(p,obj,"function(){return Array.from(this.files,f=>({name:f.name,bytes:f.size}))}").await?;
+                ensure!(actual==expected,"FILE_READBACK_MISMATCH");
+                return Ok(wrap(p,json!({"files":actual,"count":files.len()})));
+            }
+            let status=self.upload_response(p,start,endpoint,partial).await?;
+            if mode=="response"{return Ok(wrap(p,json!({"http":status})))}
+            let image=self.js(p,"image",a).await?;
+            ensure!(image["width"].as_u64().is_some_and(|w|w>0),"IMAGE_MISSING");
+            if let Some(n)=a["image_count"].as_u64(){ensure!(image["count"]==n,"IMAGE_COUNT_MISMATCH")}
+            Ok(wrap(p,json!({"image":image,"http":status})))
+        }.await;
+        let reset = self
+            .link
             .send(
                 sid,
                 "Page.setInterceptFileChooserDialog",
                 json!({"enabled":false}),
             )
-            .await?;
+            .await;
+        if let Ok(obj) = input {
+            let _ = self
+                .link
+                .send(sid, "Runtime.releaseObject", json!({"objectId":obj}))
+                .await;
+        }
+        reset?;
         result
+    }
+    async fn upload_response(
+        &self,
+        p: &Page,
+        start: u64,
+        endpoint: &str,
+        partial: bool,
+    ) -> Result<u64> {
+        let status = self
+            .link
+            .wait_session(p, 15000, |tree| {
+                let current = tree.get(&p.id)?;
+                if current.denied_since(p).is_some() {
+                    return Some(0);
+                }
+                current
+                    .responses
+                    .iter()
+                    .find(|(_, url, _, seq, frame)| {
+                        *seq > start
+                            && frame == p.frame_id()
+                            && if partial {
+                                url.contains(endpoint)
+                            } else {
+                                url == endpoint
+                            }
+                    })
+                    .map(|v| v.2)
+            })
+            .await?;
+        ensure!((200..300).contains(&status), "HTTP_FAILURE");
+        Ok(status)
     }
     async fn response(&self, p: &Page, n: u64, endpoint: &str) -> Result<u64> {
         let status = self
@@ -584,7 +714,7 @@ impl Live {
                 current
                     .responses
                     .iter()
-                    .find(|(i, u, _)| *i > n && u == endpoint)
+                    .find(|(i, u, ..)| *i > n && u == endpoint)
                     .map(|r| r.2)
             })
             .await?;
@@ -599,6 +729,7 @@ impl Live {
         a: &Value,
         stamp: &(String, String, String),
     ) -> Result<Value> {
+        ensure!(p.frame_id() == p.id, "UNSUPPORTED_SUBMISSION_FRAME");
         let j = Job {
             key: req(a, "idempotency_key")?,
             task: &l.task,
@@ -665,7 +796,7 @@ impl Live {
                 .send(
                     &p.session,
                     "Page.createIsolatedWorld",
-                    json!({"frameId":p.id,"worldName":"neo-v2-isolated"}),
+                    json!({"frameId":p.frame_id(),"worldName":"neo-v2-isolated"}),
                 )
                 .await?;
             let context = world["executionContextId"]

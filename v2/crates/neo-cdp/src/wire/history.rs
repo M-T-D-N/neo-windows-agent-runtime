@@ -17,6 +17,8 @@ impl History {
 }
 impl Link {
     pub(crate) fn start_action(&self, p: &Page) {
+        p.download_cursor
+            .store(p.download_seq, std::sync::atomic::Ordering::SeqCst);
         p.popup_cursor.store(
             self.history.borrow().seq,
             std::sync::atomic::Ordering::SeqCst,
@@ -37,14 +39,17 @@ impl Link {
         } else {
             None
         };
+        // Freeze the initial cursor: another action may reset it while we sleep.
+        let start = cursor
+            .as_ref()
+            .map_or(0, |v| v.load(std::sync::atomic::Ordering::SeqCst));
+        let since = a["since_seq"].as_u64().unwrap_or(start);
         let mut events = self.history.subscribe();
         let mut lost = self.lost.clone();
         let observed=timeout(Duration::from_millis(ms),async{
             loop{
                 let found={
                     let h=events.borrow_and_update();
-                    let start=cursor.as_ref().map_or(0,|v|v.load(std::sync::atomic::Ordering::SeqCst));
-                    let since=a["since_seq"].as_u64().unwrap_or(start);
                     h.events.iter().find(|(seq,target,parent,_)|*seq>since&&if popup{parent.as_deref()==Some(id)}else{parent.is_none()&&target==id}).cloned()
                 };
                 if let Some((seq,target,opener,url))=found {

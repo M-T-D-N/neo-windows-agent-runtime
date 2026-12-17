@@ -26,7 +26,9 @@ impl Shim {
         send(&mut pipe, &h)?;
         let ack = receive(&mut pipe)?;
         ensure!(
-            ack["pid"] == pid && ack["protocol_ver"] == neo_protocol::VERSION,
+            ack["pid"] == pid
+                && ack["protocol_ver"] == neo_protocol::VERSION
+                && ack["state"] == h["state"],
             "bad handshake"
         );
         Ok(pipe)

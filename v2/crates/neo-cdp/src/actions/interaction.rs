@@ -72,6 +72,9 @@ impl Live {
                 )
                 .await?;
             self.link.start_action(root);
+            if p.id != root.id {
+                self.link.start_action(p);
+            }
             match op {
                 "act" => self.act(p, a, &sent).await,
                 _ if a["action"] == "download" => self.download(p, a, &sent).await,
@@ -164,7 +167,16 @@ impl Live {
             actual["dialog"] = q.last_dialog.clone();
         }
         let mut out = wrap(p, actual.clone());
-        for k in ["ok", "dispatched", "post_state", "dialog"] {
+        for k in [
+            "ok",
+            "dispatched",
+            "post_state",
+            "dialog",
+            "scroll_x",
+            "scroll_y",
+            "scroll_height",
+            "client_height",
+        ] {
             if let Some(v) = actual.get(k) {
                 out[k] = v.clone()
             }
@@ -185,14 +197,14 @@ impl Live {
         if q.navigation != p.navigation
             || q.load != p.load
             || q.same_doc != p.same_doc
-            || q.url != p.url
+            || (p.frame_id() == p.id && q.url != p.url)
         {
             return "navigated";
         }
         if v["not_clicked"] == true {
             return "element_gone";
         }
-        if v.get("value").is_some() {
+        if v.get("value").is_some() || v.get("scroll_y").is_some() {
             return "present";
         }
         "unconfirmed"
@@ -201,34 +213,70 @@ impl Live {
         let ctx = self.world(p, None).await?;
         let point = self.js_in(p, ctx, "point", a).await?;
         Self::available(&point)?;
-        let x = point["x"].as_f64().context("INVALID_POINT")?;
-        let y = point["y"].as_f64().context("INVALID_POINT")?;
+        let coords = self.pointer_coordinates(p, &point).await?;
+        let ((x, y), _) = coords;
+        let sid = &p.session;
         let mouse = |ty: &str, button: &str, buttons: u8, count: u8| json!({"type":ty,"x":x,"y":y,"button":button,"buttons":buttons,"clickCount":count,"pointerType":"mouse"});
         let method = "Input.dispatchMouseEvent";
+        let moved = mouse("mouseMoved", "none", 0, 0);
+        let hover = a["kind"] == "hover";
+        // Address the selected renderer directly. While a minimized tab
+        // composites a fresh OOPIF the main renderer can hit only its owner.
         self.link
-            .send(&p.session, method, mouse("mouseMoved", "none", 0, 0))
+            .tracked(sid, method, moved, 4, hover.then(|| sent.clone()))
             .await?;
-        let check = self.js_in(p, ctx, "confirm", a).await?;
-        Self::available(&check)?;
+        if hover {
+            return Ok(());
+        }
         let _arm = p.policy.arm(&p.session, a)?;
-        self.link
-            .tracked(
-                &p.session,
-                method,
-                mouse("mousePressed", "left", 1, 1),
-                4,
-                Some(sent.clone()),
-            )
-            .await?;
-        self.link
-            .send(&p.session, method, mouse("mouseReleased", "left", 0, 1))
-            .await?;
+        let clicks = if a["kind"] == "dblclick" { 2 } else { 1 };
+        for count in 1..=clicks {
+            let check = self.js_in(p, ctx, "confirm", a).await?;
+            Self::available(&check)?;
+            ensure!(
+                self.pointer_coordinates(p, &check).await? == coords,
+                "ELEMENT_CHANGED"
+            );
+            if count > 1 {
+                self.check_document(p)?;
+            }
+            self.link
+                .tracked(
+                    sid,
+                    method,
+                    mouse("mousePressed", "left", 1, count),
+                    4,
+                    Some(sent.clone()),
+                )
+                .await?;
+            self.link
+                .send(sid, method, mouse("mouseReleased", "left", 0, count))
+                .await?;
+        }
         Ok(())
     }
     async fn act(&self, p: &Page, a: &Value, sent: &Sent) -> Result<Value> {
         let kind = req(a, "kind")?;
         req(a, "ref")?;
-        if kind == "click" {
+        if kind == "scroll" {
+            let mut args = a.clone();
+            ensure!(
+                a.get("delta_x").is_some() || a.get("delta_y").is_some(),
+                "INVALID_DELTA"
+            );
+            for k in ["delta_x", "delta_y"] {
+                if let Some(v) = a.get(k) {
+                    ensure!(v.as_f64().is_some_and(f64::is_finite), "INVALID_DELTA");
+                } else {
+                    args[k] = json!(0);
+                }
+            }
+            let result = self.js(p, "act", &args).await?;
+            Self::available(&result)?;
+            sent.sent();
+            return Ok(result);
+        }
+        if matches!(kind, "click" | "hover" | "dblclick") {
             self.trusted_click(p, a, sent).await?;
         } else {
             ensure!(

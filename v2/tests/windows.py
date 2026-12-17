@@ -29,10 +29,15 @@ name = "neo-broker-test-" + key
 pipe = "\\\\.\\pipe\\" + name
 base = z / "state"
 base.mkdir(exist_ok=True)
-alt = z / "next" / key / "neo-broker.exe"
+exe = z / "next" / key / "agent" / "2.0.5"
+exe.mkdir(parents=True)
+for binary in (shim, broker):
+    shutil.copyfile(binary, exe / binary.name)
+shim, broker = exe / shim.name, exe / broker.name
+alt = exe.parent / "2.1.0" / "neo-broker.exe"
 alt.parent.mkdir(parents=True)
 shutil.copyfile(broker, alt)
-os.environ["NEO_ALLOWED_DIRS"] = os.pathsep.join([str(exe), str(alt.parent)])
+
 os.environ["NEO_STATE_DIR"] = str(base)
 db = base / name / "broker.sqlite"
 task = str(uuid.uuid4())

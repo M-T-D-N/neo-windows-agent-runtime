@@ -7,7 +7,7 @@ use sqlx::{
 use std::path::Path;
 
 mod leases;
-pub use leases::Lease;
+pub use leases::{Lease, valid_label};
 pub struct Store {
     db: SqliteConnection,
     pub generation: i64,
@@ -87,7 +87,7 @@ impl Store {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        ensure!((0..=4).contains(&version), "unsupported schema");
+        ensure!((0..=5).contains(&version), "unsupported schema");
         if version == 0 {
             let ddl = include_str!("schema.sql")
                 .split_once("CREATE TABLE")
@@ -100,7 +100,10 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        if version < 4 {
+        if version < 5 {
+            sqlx::query("ALTER TABLE leases ADD COLUMN label TEXT")
+                .execute(&mut *tx)
+                .await?;
             sqlx::raw_sql(
                 "DROP TRIGGER IF EXISTS lease_INSERT;DROP TRIGGER IF EXISTS lease_UPDATE;",
             )
@@ -109,7 +112,7 @@ impl Store {
             sqlx::raw_sql(include_str!("leases.sql"))
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("PRAGMA user_version=4")
+            sqlx::query("PRAGMA user_version=5")
                 .execute(&mut *tx)
                 .await?;
         }

@@ -6,7 +6,10 @@ CREATE TABLE IF NOT EXISTS forced_closures(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS unique_live_target ON leases(browser_generation,target_id) WHERE state='active';
 CREATE TRIGGER IF NOT EXISTS lease_INSERT BEFORE INSERT ON leases
-WHEN NEW.browser_generation<1 OR (NEW.last_safe_url NOT LIKE 'http%://_%' AND NEW.last_safe_url<>'about:blank')
+WHEN (NEW.label IS NOT NULL AND (
+ typeof(NEW.label)<>'text' OR length(NEW.label)>180 OR instr(NEW.label,char(0))>0
+ OR NEW.label GLOB ('*['||char(1)||'-'||char(31)||char(127)||'-'||char(159)||']*')))
+ OR NEW.browser_generation<1 OR (NEW.last_safe_url NOT LIKE 'http%://_%' AND NEW.last_safe_url<>'about:blank')
  OR instr(NEW.last_safe_url,'@')>0 OR instr(NEW.last_safe_url,char(92))>0
  OR instr(NEW.last_safe_url,' ')>0 OR instr(NEW.last_safe_url,char(0))>0
  OR EXISTS(WITH RECURSIVE parts(s) AS (
@@ -26,7 +29,10 @@ WHEN NEW.browser_generation<1 OR (NEW.last_safe_url NOT LIKE 'http%://_%' AND NE
  OR NEW.state<>'active' OR EXISTS(SELECT 1 FROM leases WHERE lease_id=NEW.lease_id OR (state='active' AND (work_key=NEW.work_key OR (target_id=NEW.target_id AND browser_generation=NEW.browser_generation))))
 BEGIN SELECT RAISE(ABORT,'unsafe lease'); END;
 CREATE TRIGGER IF NOT EXISTS lease_UPDATE BEFORE UPDATE ON leases
-WHEN NEW.browser_generation<1 OR (NEW.last_safe_url NOT LIKE 'http%://_%' AND NEW.last_safe_url<>'about:blank')
+WHEN NEW.label IS NOT OLD.label OR (NEW.label IS NOT NULL AND (
+ typeof(NEW.label)<>'text' OR length(NEW.label)>180 OR instr(NEW.label,char(0))>0
+ OR NEW.label GLOB ('*['||char(1)||'-'||char(31)||char(127)||'-'||char(159)||']*')))
+ OR NEW.browser_generation<1 OR (NEW.last_safe_url NOT LIKE 'http%://_%' AND NEW.last_safe_url<>'about:blank')
  OR instr(NEW.last_safe_url,'@')>0 OR instr(NEW.last_safe_url,char(92))>0
  OR instr(NEW.last_safe_url,' ')>0 OR instr(NEW.last_safe_url,char(0))>0
  OR EXISTS(WITH RECURSIVE parts(s) AS (

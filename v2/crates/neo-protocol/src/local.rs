@@ -60,6 +60,58 @@ pub fn own_sid() -> Result<String> {
 pub fn sibling(name: &str) -> Result<PathBuf> {
     Ok(env::current_exe()?.with_file_name(name))
 }
+fn reject_links(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    for item in path.ancestors() {
+        ensure!(
+            item.symlink_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "peer link"
+        );
+    }
+    Ok(())
+}
+fn trusted_image(path: &std::path::Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "peer path");
+    reject_links(path)?;
+    ensure!(path.is_file(), "peer image");
+    Ok(path.canonicalize()?)
+}
+fn numeric_version(dir: &std::path::Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    let mut parts = name.split('.');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|v| v.is_ascii_digit()))
+    }) && parts.next().is_none()
+}
+fn check_images(peer: &std::path::Path, local: &std::path::Path, expected: &str) -> Result<()> {
+    let exe = trusted_image(peer)?;
+    let local = trusted_image(local)?;
+    let root = exe.parent().ok_or_else(|| anyhow::anyhow!("peer root"))?;
+    let here = local
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("local root"))?;
+    ensure!(
+        exe.file_name() == Some(std::ffi::OsStr::new(expected))
+            && (root == here
+                || (numeric_version(root)
+                    && numeric_version(here)
+                    && root.parent() == here.parent()
+                    && root
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .is_some_and(|p| p.eq_ignore_ascii_case("agent")))),
+        "peer executable"
+    );
+    Ok(())
+}
+fn same_identity(session: u32, local: u32, sid: &str, own: &str) -> bool {
+    session == local && sid == own
+}
 pub fn verify_peer(pipe: &impl AsRawHandle, client: bool, expected: &str) -> Result<u32> {
     let mut pid = 0;
     unsafe {
@@ -76,7 +128,7 @@ pub fn verify_peer(pipe: &impl AsRawHandle, client: bool, expected: &str) -> Res
         check(ProcessIdToSessionId(pid, &mut sess))?;
         check(ProcessIdToSessionId(std::process::id(), &mut local))?;
         ensure!(
-            sess == local && token_sid(p.0)? == own_sid()?,
+            same_identity(sess, local, &token_sid(p.0)?, &own_sid()?),
             "peer user or session"
         );
         let mut buf = vec![0u16; 32768];
@@ -88,18 +140,7 @@ pub fn verify_peer(pipe: &impl AsRawHandle, client: bool, expected: &str) -> Res
             &mut len,
         ))?;
         let exe = PathBuf::from(String::from_utf16(&buf[..len as usize])?);
-        let exe = exe.canonicalize()?;
-        let local = env::current_exe()?.canonicalize()?;
-        let root = exe.parent().ok_or_else(|| anyhow::anyhow!("peer root"))?;
-        let approved = env::var_os("NEO_ALLOWED_DIRS").is_some_and(|paths| {
-            env::split_paths(&paths)
-                .any(|p| p.is_absolute() && p.canonicalize().is_ok_and(|v| v == root))
-        });
-        ensure!(
-            exe.file_name() == Some(std::ffi::OsStr::new(expected))
-                && (Some(root) == local.parent() || approved),
-            "peer executable"
-        );
+        check_images(&exe, &env::current_exe()?, expected)?;
     }
     Ok(pid)
 }
@@ -274,4 +315,90 @@ impl Config {
             .security_qos_flags(0x10000)
             .open(&self.pipe)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn peer_boundaries() -> Result<()> {
+    let base = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let image = |folder: &str, name: &str| -> Result<PathBuf> {
+        let dir = base.join(folder);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(name);
+        std::fs::write(&path, [])?;
+        Ok(path)
+    };
+    let shim = "neo-shim.exe";
+    let local = image("agent/2.1.0", "neo-broker.exe")?;
+    let older = image("agent/2.0.5", shim)?;
+    check_images(&older, &local, shim)?;
+    check_images(&local, &older, "neo-broker.exe")?;
+    check_images(&image("agent/2.1.0", shim)?, &local, shim)?;
+    assert!(check_images(&local, &older, shim).is_err());
+    for bad in [
+        "agent/v2.0.5",
+        "agent/2..1",
+        "agent/2.0",
+        "agent/2.0.3-beta",
+        "agent/2.0.1.9",
+        "other/agent/2.0.5",
+        "agent/sub/2.0.5",
+    ] {
+        let peer = image(bad, shim)?;
+        assert!(check_images(&peer, &local, shim).is_err());
+        assert!(check_images(&local, &peer, "neo-broker.exe").is_err());
+    }
+    assert!(
+        check_images(
+            &image("other/2.0.5", shim)?,
+            &image("other/2.1.0", "neo-broker.exe")?,
+            shim
+        )
+        .is_err()
+    );
+    // Links resolving to an otherwise allowed peer must still be rejected.
+    let alias = base.join("agent/2.0.6");
+    let target = base.join("agent/2.0.5");
+    let created=std::process::Command::new("powershell.exe")
+        .args(["-NoProfile","-NonInteractive","-Command",
+        "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:TEST_JUNCTION -Target $env:TEST_REAL | Out-Null"])
+        .env("TEST_JUNCTION",&alias).env("TEST_REAL",&target).status()?;
+    ensure!(created.success(), "junction creation failed");
+    assert_eq!(alias.canonicalize()?, target.canonicalize()?);
+    assert!(check_images(&alias.join(shim), &local, shim).is_err());
+    assert!(check_images(&local, &alias.join(shim), "neo-broker.exe").is_err());
+    std::fs::remove_dir(&alias)?;
+    match std::os::windows::fs::symlink_dir(&target, &alias) {
+        Ok(()) => {
+            assert!(check_images(&alias.join(shim), &local, shim).is_err());
+            std::fs::remove_dir(&alias)?;
+            eprintln!("SYMLINK_REJECTED");
+        }
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            // Standard Windows compatibility link. Inspect only link metadata.
+            let drive =
+                env::var_os("SystemDrive").ok_or_else(|| anyhow::anyhow!("system drive"))?;
+            let mut link = drive;
+            link.push(r"\Users\All Users");
+            let existing = PathBuf::from(link);
+            ensure!(
+                existing.symlink_metadata()?.file_type().is_symlink(),
+                "symlink fixture unavailable"
+            );
+            assert_eq!(
+                reject_links(&existing)
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some("peer link")
+            );
+            eprintln!("SYMLINK_REJECTED existing Windows directory link");
+        }
+        Err(e) => return Err(e.into()),
+    }
+    assert!(same_identity(1, 1, "a", "a"));
+    assert!(!same_identity(1, 2, "a", "a"));
+    assert!(!same_identity(1, 1, "a", "b"));
+    std::fs::remove_dir_all(base)?;
+    Ok(())
 }

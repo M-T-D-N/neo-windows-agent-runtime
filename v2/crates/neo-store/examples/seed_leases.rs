@@ -30,6 +30,7 @@ async fn main() -> Result<()> {
                 task.clone()
             },
             tier: tier.into(),
+            label: None,
             work: (tier == "durable").then(|| format!("phase1:{id}")),
             target: format!("T-{id}"),
             generation: 1,

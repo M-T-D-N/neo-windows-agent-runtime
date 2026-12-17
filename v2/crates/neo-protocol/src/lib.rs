@@ -148,7 +148,7 @@ pub fn catalog() -> Vec<Value> {
         (
             "tabs",
             false,
-            json!({"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close"]},"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":t,"url":t,"lease_id":t}),
+            json!({"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close"]},"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":{"type":"string","maxLength":180},"url":t,"lease_id":t}),
             vec!["action"],
         ),
         (
@@ -172,19 +172,19 @@ pub fn catalog() -> Vec<Value> {
         (
             "navigate",
             false,
-            json!({"lease_id":t,"url":t,"dialog_policy":policy,"action":{"enum":["goto","reload"]}}),
+            json!({"lease_id":t,"url":t,"wait_until":{"enum":["load","domcontentloaded"],"default":"load"},"dialog_policy":policy,"action":{"enum":["goto","reload"]}}),
             vec!["lease_id", "action"],
         ),
         (
             "act",
             false,
-            json!({"lease_id":t,"ref":t,"dialog_policy":policy,"counter":t,"frame_path":path,"kind":{"enum":["click","fill","type","select","press"]},"value":{"type":"string"}}),
+            json!({"lease_id":t,"ref":t,"dialog_policy":policy,"counter":t,"frame_path":path,"kind":{"enum":["click","fill","type","select","press","hover","dblclick","scroll"]},"delta_x":{"type":"number"},"delta_y":{"type":"number"},"value":{"type":"string"}}),
             vec!["lease_id", "kind", "ref"],
         ),
         (
             "run_plan",
             false,
-            json!({"lease_id":t,"steps":{"maxItems":64,"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["wait","assert","fill","upload","click","verify_net","extract","work_submit","navigate","type","press","select","read","snapshot"]},"assert_url":t,"assert_selector":t,"assert_no_dialog":{"type":"boolean"},"dialog_policy":policy},"required":["op"]}}}),
+            json!({"lease_id":t,"steps":{"maxItems":64,"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["wait","assert","fill","upload","click","hover","dblclick","scroll","verify_net","extract","work_submit","navigate","type","press","select","read","snapshot"]},"delta_x":{"type":"number"},"delta_y":{"type":"number"},"frame_path":path,"paths":{"type":"array","minItems":1,"items":t},"verify_mode":{"enum":["files","response","image"]},"endpoint_contains":t,"assert_url":t,"assert_selector":t,"assert_no_dialog":{"type":"boolean"},"dialog_policy":policy},"required":["op"]}}}),
             vec!["lease_id", "steps"],
         ),
         (
@@ -202,7 +202,7 @@ pub fn catalog() -> Vec<Value> {
         (
             "transfer",
             false,
-            json!({"lease_id":t,"action":{"enum":["upload","download"]},"ref":t,"path":t,"frame_path":path,"endpoint":t,"max_bytes":{"type":"integer","minimum":1,"maximum":536870912},"url_contains":t,"timeout_ms":{"type":"integer"},"images":t,"image_count":{"type":"integer","minimum":1}}),
+            json!({"lease_id":t,"action":{"enum":["upload","download"]},"ref":t,"path":t,"paths":{"type":"array","minItems":1,"items":t},"verify_mode":{"enum":["files","response","image"]},"endpoint_contains":t,"frame_path":path,"endpoint":t,"max_bytes":{"type":"integer","minimum":1,"maximum":536870912},"url_contains":t,"timeout_ms":{"type":"integer"},"images":t,"image_count":{"type":"integer","minimum":1}}),
             vec!["lease_id", "action", "ref"],
         ),
         (

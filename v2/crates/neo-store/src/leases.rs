@@ -6,6 +6,7 @@ pub struct Lease {
     pub task: String,
     pub tier: String,
     pub work: Option<String>,
+    pub label: Option<String>,
     pub target: String,
     pub generation: i64,
     pub url: String,
@@ -56,6 +57,9 @@ fn check_fields(url: &str, dirty: &str) -> Result<()> {
     );
     Ok(())
 }
+pub fn valid_label(label: &str) -> bool {
+    label.chars().count() <= 180 && !label.chars().any(char::is_control)
+}
 impl Store {
     pub async fn insert_lease(&mut self, l: &Lease) -> Result<()> {
         check_fields(&l.url, &l.dirty)?;
@@ -66,6 +70,7 @@ impl Store {
                 && l.generation > 0
                 && l.state == "active"
                 && matches!(l.tier.as_str(), "ephemeral" | "durable")
+                && l.label.as_deref().is_none_or(valid_label)
                 && l.work.as_deref().is_none_or(valid_work),
             "invalid lease"
         );
@@ -79,8 +84,8 @@ impl Store {
             .await?;
             ensure!(!taken, "work lease already active");
         }
-        sqlx::query("INSERT INTO leases(lease_id,task_id,tier,work_key,target_id,browser_generation,last_safe_url,dirty_state,state,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?, 'active',?9,?9)")
-    .bind(&l.id).bind(&l.task).bind(&l.tier).bind(&l.work).bind(&l.target).bind(l.generation).bind(&l.url).bind(&l.dirty).bind(now()).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO leases(lease_id,task_id,tier,work_key,target_id,browser_generation,last_safe_url,dirty_state,state,created_at_ms,updated_at_ms,label) VALUES(?,?,?,?,?,?,?,?, 'active',?9,?9,?10)")
+    .bind(&l.id).bind(&l.task).bind(&l.tier).bind(&l.work).bind(&l.target).bind(l.generation).bind(&l.url).bind(&l.dirty).bind(now()).bind(&l.label).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -97,6 +102,7 @@ impl Store {
                     id: r.try_get("lease_id")?,
                     task: r.try_get("task_id")?,
                     tier: r.try_get("tier")?,
+                    label: r.try_get("label")?,
                     work: r.try_get("work_key")?,
                     target: r.try_get("target_id")?,
                     generation: r.try_get("browser_generation")?,
@@ -187,6 +193,56 @@ impl Store {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn v4_upgrade_preserves_leases_and_guards() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("neo-v4-{}-{}.sqlite", std::process::id(), now()));
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await?;
+        sqlx::raw_sql(include_str!("schema.sql"))
+            .execute(&mut db)
+            .await?;
+        sqlx::raw_sql(include_str!("guards.sql"))
+            .execute(&mut db)
+            .await?;
+        sqlx::raw_sql("INSERT INTO leases VALUES('L','T','durable','W','A',1,'about:blank','dirty','active',1,2);
+          INSERT INTO leases VALUES('P','T','ephemeral',NULL,'B',1,'about:blank','clean','closed',3,4);
+          CREATE TRIGGER lease_INSERT BEFORE INSERT ON leases BEGIN SELECT RAISE(ABORT,'old insert'); END;
+          CREATE TRIGGER lease_UPDATE BEFORE UPDATE ON leases BEGIN SELECT RAISE(ABORT,'old update'); END;
+          PRAGMA user_version=4;").execute(&mut db).await?;
+        db.close().await?;
+        let mut store = Store::open(&path).await?;
+        let v: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut store.db)
+            .await?;
+        assert_eq!(v, 5);
+        let rows = store.list_leases("T").await?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].dirty, "dirty");
+        assert_eq!(rows[1].state, "closed");
+        assert!(rows.iter().all(|l| l.label.is_none()));
+        let mut l = rows[0].clone();
+        l.id = "N".into();
+        l.target = "C".into();
+        l.work = None;
+        for bad in ["x".repeat(181), "a\0".into(), "\u{85}".into(), "\n".into()] {
+            l.label = Some(bad.clone());
+            assert!(store.insert_lease(&l).await.is_err());
+            assert!(sqlx::query("INSERT INTO leases VALUES('N','T','durable',NULL,'C',1,'about:blank','clean','active',0,0,?)").bind(bad).execute(&mut store.db).await.is_err());
+        }
+        l.label = Some("가".repeat(180));
+        store.insert_lease(&l).await?;
+        store.db.close().await?;
+        let mut again = Store::open(&path).await?;
+        assert_eq!(again.list_leases("T").await?[1], l);
+        again.db.close().await?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+    #[tokio::test]
     async fn expire_inventory_atomic() -> Result<()> {
         let mut db = Store::open(Path::new(":memory:")).await?;
         let g = db.browser_generation("test").await?;
@@ -194,6 +250,7 @@ mod tests {
             id: "L1".into(),
             task: "T".into(),
             tier: "durable".into(),
+            label: None,
             work: Some("work".into()),
             target: "T1".into(),
             generation: g,
@@ -224,7 +281,7 @@ mod tests {
         {
             check_fields(url, "clean")?;
             sqlx::query(
-                "INSERT INTO leases VALUES(?1,'a','ephemeral',NULL,?1,1,?2,'clean','active',0,0)",
+                "INSERT INTO leases VALUES(?1,'a','ephemeral',NULL,?1,1,?2,'clean','active',0,0,NULL)",
             )
             .bind(n.to_string())
             .bind(url)
@@ -254,6 +311,7 @@ mod tests {
             id: "L-1".into(),
             task: "owner".into(),
             tier: "durable".into(),
+            label: None,
             work: Some("A".into()),
             target: "T1".into(),
             generation: 1,
@@ -266,7 +324,7 @@ mod tests {
         b.id = "L-2".into();
         b.target = "T2".into();
         assert!(s.insert_lease(&b).await.is_err());
-        let direct = "INSERT INTO leases SELECT 'L-2',task_id,tier,?, 'T2',browser_generation,?,dirty_state,state,created_at_ms,updated_at_ms FROM leases WHERE lease_id='L-1'";
+        let direct = "INSERT INTO leases SELECT 'L-2',task_id,tier,?, 'T2',browser_generation,?,dirty_state,state,created_at_ms,updated_at_ms,label FROM leases WHERE lease_id='L-1'";
         assert!(
             sqlx::query(direct)
                 .bind("A")

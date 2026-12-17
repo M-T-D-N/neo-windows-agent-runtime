@@ -1026,9 +1026,10 @@ def recovery(c):
     quit_browser()
     wait(lambda: not c.call("browser_status").get("browser_attached"))
     t = clock()
-    wait(lambda: c.call("browser_status").get("reattaching") is False, 9)
+    # Six watcher delays total 12.1 seconds, plus identity checks.
+    wait(lambda: c.call("browser_status").get("reattaching") is False, 17)
     waited = ms(t)
-    assert waited > 3500
+    assert waited > 11500
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         dead = s.getsockname()[1]
