@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use neo_protocol::local::{own_sid, process_sid, wide};
 use sha2::{Digest, Sha256};
 use std::{
@@ -195,7 +195,11 @@ impl Launch {
     pub fn identify(&self) -> Result<Identity> {
         let txt = fs::read_to_string(self.root.join("DevToolsActivePort"))?;
         let mut lines = txt.lines();
-        let port = lines.next().unwrap_or_default().parse::<u16>()?;
+        let port = lines
+            .next()
+            .unwrap_or_default()
+            .parse::<u16>()
+            .context("INVALID_ENDPOINT")?;
         let path = lines.next().unwrap_or_default();
         ensure!(
             lines.next().is_none()

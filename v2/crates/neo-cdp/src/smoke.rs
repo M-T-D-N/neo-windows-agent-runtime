@@ -19,6 +19,7 @@ pub async fn smoke(base: &Path) -> Result<()> {
         current: watch::channel(None).0,
         start: Mutex::new(()),
         watcher: Mutex::new(None),
+        reason: watch::channel("NOT_ATTACHED").0,
     });
     let mut child = h.cfg.launch_child()?;
     let pid = child.id();
@@ -48,8 +49,37 @@ pub async fn smoke(base: &Path) -> Result<()> {
             live.list(&task, &json!({"scope":"mine"}))?["tabs"][0]["target_id"] == v["target_id"],
             "missing tab"
         );
+        // Detach only the disposable smoke target. A second CDP client cannot
+        // detach a session owned by this connection.
+        let id = req(&v, "target_id")?;
+        let before = live.link.ready(id).await?;
+        live.link
+            .send(
+                "",
+                "Target.detachFromTarget",
+                json!({"sessionId":before.session}),
+            )
+            .await?;
+        live.link
+            .wait(1000, |t| {
+                t.get(id)
+                    .filter(|p| p.state == SessionState::Detached)
+                    .map(|_| ())
+            })
+            .await?;
+        let start = Instant::now();
+        let recovered = live.link.ready(id).await?;
+        ensure!(
+            before.session != recovered.session
+                && recovered.state == SessionState::Ready
+                && h.cfg.identify()?.id == pid,
+            "session recovery failed"
+        );
+        eprintln!("DETACH_OK {pid} {}", start.elapsed().as_micros());
         live.invoke(&db, &task, "snapshot", &json!({"lease_id":v["lease_id"]}))
             .await?;
+        #[cfg(all(test, feature = "lifecycle-fixture"))]
+        popup_actions(&live, &recovered).await?;
         let close = live
             .invoke(
                 &db,
@@ -91,4 +121,49 @@ pub async fn smoke(base: &Path) -> Result<()> {
     result?;
     println!("SMOKE_OK {pid}");
     Ok(())
+}
+
+// Script-created popups have no write lease. Exercise the input pipeline
+// directly in a private, freshly launched test browser, never via the router.
+#[cfg(all(test, feature = "lifecycle-fixture"))]
+async fn popup_actions(live: &Live, root: &Page) -> Result<()> {
+    for a in [
+        json!({"kind":"click","ref":"#hit"}),
+        json!({"kind":"press","ref":"#field","value":"Control+Enter"}),
+    ] {
+        live.link.send(&root.session,"Runtime.evaluate",json!({"expression":"!!window.open('about:blank','_blank','popup,width=460,height=600')","userGesture":true})).await?;
+        let id = live
+            .link
+            .wait(3000, |t| {
+                t.values()
+                    .find(|p| p.opener_id.as_ref() == Some(&root.id) && p.kind == "page")
+                    .map(|p| p.id.clone())
+            })
+            .await?;
+        let child = live.link.ready(&id).await?;
+        live.link.send(&child.session,"Page.setDocumentContent",json!({"frameId":id,"html":r#"<button id=hit onclick="if(event.isTrusted)window.close()">Close</button><input id=field onkeydown="if(event.isTrusted&&event.ctrlKey&&event.key==='Enter')window.close()">"#})).await?;
+        let child = live.link.ready(&id).await?;
+        let v = live.interaction(&child, &child, "act", &a).await?;
+        ensure!(
+            v["dispatched"] == true && v["ok"] == true && v["post_state"] == "target_closed",
+            "popup result {v}"
+        );
+        let targets = live.link.send("", "Target.getTargets", json!({})).await?;
+        let rows = targets["targetInfos"].as_array().context("inventory")?;
+        ensure!(
+            !rows.iter().any(|q| q["targetId"] == id)
+                && rows.iter().any(|q| q["targetId"] == root.id),
+            "popup inventory"
+        );
+        println!("POPUP_OK {}", req(&a, "kind")?);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "lifecycle-fixture"))]
+#[tokio::test]
+async fn popup_test() -> Result<()> {
+    let path =
+        std::env::var_os("NEO_LIFECYCLE_TRIAL").context("isolated test directory required")?;
+    smoke(Path::new(&path)).await
 }

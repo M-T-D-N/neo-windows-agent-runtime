@@ -1,0 +1,331 @@
+use super::*;
+use crate::wire::Sent;
+impl Live {
+    async fn layout(&self, sid: &str) -> Result<bool> {
+        let v = self
+            .link
+            .send(sid, "Page.getLayoutMetrics", json!({}))
+            .await?;
+        let layout = &v["cssLayoutViewport"];
+        let small = layout["clientWidth"].as_f64().context("INVALID_VIEWPORT")? < 320.0
+            || layout["clientHeight"]
+                .as_f64()
+                .context("INVALID_VIEWPORT")?
+                < 200.0;
+        if small {
+            self.link
+                .send(
+                    sid,
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({"width":1440,"height":900,"deviceScaleFactor":1,"mobile":false}),
+                )
+                .await?;
+        }
+        Ok(small)
+    }
+    pub(crate) async fn denied(&self, p: &Page) -> Option<Value> {
+        let now = self.link.tree.borrow().get(&p.id).cloned()?;
+        if now.dialog_pending && now.last_dialog["handled"] != "deferred" {
+            let _ = self
+                .link
+                .wait(350, |t| {
+                    t.get(&p.id)
+                        .is_none_or(|v| !v.dialog_pending || v.dialog > now.dialog)
+                        .then_some(())
+                })
+                .await;
+        }
+        self.link.tree.borrow().get(&p.id)?.denied_since(p)
+    }
+    pub(crate) async fn until_deferred(&self, p: &Page) {
+        let mut tree = self.link.tree.clone();
+        loop {
+            if tree.borrow_and_update().get(&p.id).is_some_and(|v| {
+                v.dialog > p.dialog
+                    && v.blocked["handled"] == "deferred"
+                    && v.blocked["seq"].as_u64().is_some_and(|n| n > p.dialog)
+            }) {
+                return;
+            }
+            if tree.changed().await.is_err() {
+                std::future::pending::<()>().await
+            }
+        }
+    }
+    pub(crate) async fn interaction(
+        &self,
+        root: &Page,
+        p: &Page,
+        op: &str,
+        a: &Value,
+    ) -> Result<Value> {
+        ensure!(!p.dialog_pending && !root.dialog_pending, "DIALOG_PENDING");
+        let sid = &root.session;
+        let small = self.layout(sid).await?;
+        let sent = Sent::default();
+        let run = async {
+            self.link
+                .send(
+                    sid,
+                    "Emulation.setFocusEmulationEnabled",
+                    json!({"enabled":true}),
+                )
+                .await?;
+            self.link.start_action(root);
+            match op {
+                "act" => self.act(p, a, &sent).await,
+                _ if a["action"] == "download" => self.download(p, a, &sent).await,
+                _ => self.upload(p, a, &sent).await,
+            }
+        };
+        let result = tokio::select! {
+            r=run=>r,
+            _=self.until_deferred(p),if a["dialog_policy"]["mode"]=="defer"=>Err(anyhow::anyhow!("DIALOG_DEFERRED")),
+        };
+        let (confirmed, in_flight) = sent.seal();
+        let dispatched = confirmed || in_flight;
+        // Unwind only overrides we installed. An unload can make the session
+        // vanish, but it cannot undo a mouse/key event sent on that session.
+        let reset = async {
+            let (focus, metrics) = tokio::join!(
+                self.link.send(
+                    sid,
+                    "Emulation.setFocusEmulationEnabled",
+                    json!({"enabled":false})
+                ),
+                async {
+                    if small {
+                        self.link
+                            .send(sid, "Emulation.clearDeviceMetricsOverride", json!({}))
+                            .await
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+            );
+            focus.is_ok() && metrics.is_ok()
+        };
+        // Deferred modal dialogs block renderer ACKs. Queue both resets in
+        // order but do not hold the target actor while waiting on a user.
+        if !matches!(timeout(Duration::from_millis(120), reset).await, Ok(true)) {
+            eprintln!("input viewport cleanup unconfirmed")
+        }
+        if let Some(mut denied) = self.denied(p).await {
+            denied["dispatched"] = json!(dispatched);
+            return Ok(denied);
+        }
+        if in_flight {
+            return Ok(json!({"code":"DISPATCH_OUTCOME_UNKNOWN","dispatched":true}));
+        }
+        if op != "act" {
+            return result;
+        }
+        let mut actual = match result {
+            Ok(v) => v,
+            Err(e) if !dispatched => return Err(e),
+            Err(e) if matches!(a["kind"].as_str(), Some("fill" | "select")) => {
+                let code = if e.to_string() == "COUNTER_MISMATCH" {
+                    "COUNTER_MISMATCH"
+                } else {
+                    "READBACK_MISMATCH"
+                };
+                return Ok(json!({"code":code,"dispatched":true}));
+            }
+            Err(_) => json!({"observation_unavailable":true}),
+        };
+        if !dispatched {
+            bail!("INPUT_NOT_DISPATCHED")
+        }
+        let mut state = self.post_state(p, &actual);
+        if state == "unconfirmed" {
+            let _ = self
+                .link
+                .wait(100, |t| {
+                    t.get(&p.id)
+                        .is_none_or(|q| q.navigation != p.navigation || q.load != p.load)
+                        .then_some(())
+                })
+                .await;
+            state = self.post_state(p, &actual);
+        }
+        if state == "unconfirmed" {
+            // A lost transport is not proof of a click or of page disappearance.
+            return Ok(json!({"code":"DISPATCH_OUTCOME_UNKNOWN","dispatched":true}));
+        }
+        if !actual.is_object() || actual["not_clicked"] == true {
+            actual = json!({})
+        }
+        actual["ok"] = json!(true);
+        actual["dispatched"] = json!(true);
+        actual["post_state"] = json!(state);
+        if let Some(q) = self.link.tree.borrow().get(&p.id)
+            && q.dialog > p.dialog
+        {
+            actual["dialog"] = q.last_dialog.clone();
+        }
+        let mut out = wrap(p, actual.clone());
+        for k in ["ok", "dispatched", "post_state", "dialog"] {
+            if let Some(v) = actual.get(k) {
+                out[k] = v.clone()
+            }
+        }
+        Ok(out)
+    }
+    fn post_state(&self, p: &Page, v: &Value) -> &'static str {
+        if *self.link.lost.borrow() {
+            return "unconfirmed";
+        }
+        let t = self.link.tree.borrow();
+        let Some(q) = t.get(&p.id) else {
+            return "target_closed";
+        };
+        if q.dialog > p.dialog {
+            return "dialog_opened";
+        }
+        if q.navigation != p.navigation
+            || q.load != p.load
+            || q.same_doc != p.same_doc
+            || q.url != p.url
+        {
+            return "navigated";
+        }
+        if v["not_clicked"] == true {
+            return "element_gone";
+        }
+        if v.get("value").is_some() {
+            return "present";
+        }
+        "unconfirmed"
+    }
+    pub(crate) async fn trusted_click(&self, p: &Page, a: &Value, sent: &Sent) -> Result<()> {
+        let ctx = self.world(p, None).await?;
+        let point = self.js_in(p, ctx, "point", a).await?;
+        Self::available(&point)?;
+        let x = point["x"].as_f64().context("INVALID_POINT")?;
+        let y = point["y"].as_f64().context("INVALID_POINT")?;
+        let mouse = |ty: &str, button: &str, buttons: u8, count: u8| json!({"type":ty,"x":x,"y":y,"button":button,"buttons":buttons,"clickCount":count,"pointerType":"mouse"});
+        let method = "Input.dispatchMouseEvent";
+        self.link
+            .send(&p.session, method, mouse("mouseMoved", "none", 0, 0))
+            .await?;
+        let check = self.js_in(p, ctx, "confirm", a).await?;
+        Self::available(&check)?;
+        let _arm = p.policy.arm(&p.session, a)?;
+        self.link
+            .tracked(
+                &p.session,
+                method,
+                mouse("mousePressed", "left", 1, 1),
+                4,
+                Some(sent.clone()),
+            )
+            .await?;
+        self.link
+            .send(&p.session, method, mouse("mouseReleased", "left", 0, 1))
+            .await?;
+        Ok(())
+    }
+    async fn act(&self, p: &Page, a: &Value, sent: &Sent) -> Result<Value> {
+        let kind = req(a, "kind")?;
+        req(a, "ref")?;
+        if kind == "click" {
+            self.trusted_click(p, a, sent).await?;
+        } else {
+            ensure!(
+                matches!(kind, "fill" | "select" | "press" | "type"),
+                "INVALID_PARAMS"
+            );
+            let value = req(a, "value")?;
+            if kind == "press" {
+                keys::parse(value)?;
+            }
+            if kind == "type" {
+                ensure!(!norm(value).is_empty(), "INVALID_PARAMS");
+            }
+            let focus_only = matches!(kind, "press" | "type");
+            let _edit_arm = if focus_only {
+                None
+            } else {
+                Some(p.policy.arm(&p.session, a)?)
+            };
+            let v = self.js(p, "act", a).await?;
+            let _input_arm = if focus_only {
+                Some(p.policy.arm(&p.session, a)?)
+            } else {
+                None
+            };
+            Self::available(&v)?;
+            if v["filled"] == true || kind == "select" {
+                sent.sent()
+            } else if kind == "press" {
+                self.press(p, value, sent).await?
+            } else if kind == "fill" && norm(value).is_empty() {
+                self.press(p, "Backspace", sent).await?
+            } else {
+                for (i, line) in norm(value).split('\n').enumerate() {
+                    if i != 0 {
+                        self.check_document(p)?;
+                        self.press(p, "Enter", sent).await?;
+                    }
+                    if !line.is_empty() {
+                        self.check_document(p)?;
+                        self.link
+                            .tracked(
+                                &p.session,
+                                "Input.insertText",
+                                json!({"text":line}),
+                                4,
+                                Some(sent.clone()),
+                            )
+                            .await?;
+                    }
+                }
+            }
+        }
+        let actual = self.js(p, "check", a).await?;
+        if matches!(kind, "fill" | "select") {
+            let expected = norm(req(a, "value")?);
+            ensure!(
+                norm(req(&actual, "value")?) == expected,
+                "READBACK_MISMATCH"
+            );
+            if a["counter"].is_string() {
+                ensure!(
+                    actual["counter"].as_u64() == Some(expected.chars().count() as u64),
+                    "COUNTER_MISMATCH"
+                )
+            }
+        }
+        Ok(actual)
+    }
+    fn check_document(&self, p: &Page) -> Result<()> {
+        let tree = self.link.tree.borrow();
+        let q = tree.get(&p.id).context("TARGET_CLOSED")?;
+        ensure!(
+            p.session == q.session
+                && p.navigation == q.navigation
+                && p.load == q.load
+                && p.same_doc == q.same_doc
+                && p.dialog == q.dialog
+                && !q.dialog_pending,
+            "CONTEXT_DESTROYED"
+        );
+        Ok(())
+    }
+    async fn press(&self, p: &Page, key: &str, sent: &Sent) -> Result<()> {
+        let [down, up] = keys::parse(key)?;
+        self.link
+            .tracked(
+                &p.session,
+                "Input.dispatchKeyEvent",
+                down,
+                4,
+                Some(sent.clone()),
+            )
+            .await?;
+        self.link
+            .send(&p.session, "Input.dispatchKeyEvent", up)
+            .await?;
+        Ok(())
+    }
+}

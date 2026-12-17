@@ -46,6 +46,51 @@ fn build_delta(
         next,
     )
 }
+const SNAP_LIMIT: usize = 1_400_000;
+fn compact(p: &Page, ax: &Value, dom: &Value, ax_bytes: usize) -> Result<Value> {
+    let mut left = 260_000usize;
+    let mut elements = Vec::new();
+    for e in dom["elements"].as_array().context("AX_MISSING")? {
+        let size = serde_json::to_vec(e)?.len();
+        if size > left {
+            continue;
+        }
+        left -= size;
+        elements.push(e);
+    }
+    let mut landmarks = Vec::new();
+    for n in ax["nodes"].as_array().context("AX_MISSING")? {
+        if n["ignored"] == true {
+            continue;
+        }
+        if let Some(role) = n["role"]["value"].as_str()
+            && matches!(
+                role,
+                "heading"
+                    | "banner"
+                    | "navigation"
+                    | "main"
+                    | "region"
+                    | "form"
+                    | "complementary"
+                    | "contentinfo"
+                    | "search"
+            )
+        {
+            landmarks.push(json!({"role":role,"backend":n["backendDOMNodeId"].as_u64()}));
+            if landmarks.len() == 512 {
+                break;
+            }
+        }
+    }
+    let text = req(dom, "text")?.chars().take(24000).collect::<String>();
+    let v = wrap(
+        p,
+        json!({"mode":"compact","ax":landmarks,"text":text,"elements":elements,"ax_bytes":ax_bytes,"truncated":true}),
+    );
+    ensure!(serde_json::to_vec(&v)?.len() < SNAP_LIMIT, "BYTE_BUDGET");
+    Ok(v)
+}
 impl Live {
     pub(super) async fn failure_diff(&self, root: &Page, task: &str) -> Value {
         let current = match self.link.ready(&root.id).await {
@@ -86,6 +131,10 @@ impl Live {
             self.js(p, "snapshot", a)
         )?;
         ensure!(self.document(p).await? == before, "DOCUMENT_CHANGED");
+        let ax_bytes = serde_json::to_vec(&ax)?.len();
+        if a["compact"] == true || (mode == "full" && ax_bytes >= SNAP_LIMIT) {
+            return compact(p, &ax, &dom, ax_bytes);
+        }
         let mut nodes = BTreeMap::new();
         // Only structure and native roles cross from AX. Values and labels come
         // from the masked isolated-world projection, never from raw AX values.
@@ -161,10 +210,12 @@ impl Live {
             delta
         } else {
             dom["mode"] = json!("full");
-            dom
+            dom.clone()
         };
         let result = wrap(p, result);
-        ensure!(serde_json::to_vec(&result)?.len() < 1400000, "BYTE_BUDGET");
+        if serde_json::to_vec(&result)?.len() >= SNAP_LIMIT {
+            return compact(p, &ax, &dom, ax_bytes);
+        }
         *old = Baseline {
             used,
             loader,

@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.0.1
+# Neo Windows Agent Runtime 2.0.5
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -7,13 +7,27 @@ With Windows PowerShell 5.1 or PowerShell 7+, set $exe to an absolute official N
 ```powershell
 $cfg = ./install.ps1 -BrowserExe $exe -DataRoot $data
 Get-Content -LiteralPath $cfg
+./open-neo.ps1 -Config $cfg -Check
 ```
+
+For an explicit user window, run `./open-neo.ps1 -Config $cfg`. It checks the signer and dedicated profile and asks Chromium to open a blank tab. Background agents use MCP.
 
 The installer writes one UTF-8 config.toml in the data directory. No host settings are edited. The broker requires a valid Windows trust chain and the listed signer before launch. Optional -BrowserSha256 pins an independently verified digest. Keep profile_dir and state_dir dedicated. Do not reuse any personal or v1 browser profile. Install on a local volume. Optional -CoreOnly exposes the 12 core tools. Omit pipe_name for the current user's default. Additional named pipes use neo-broker- followed by the Windows SID, a hyphen and a unique alphanumeric suffix. Reserve neo-broker-test- names for isolated tests.
 
 Use --config with an absolute file path or set NEO_CONFIG. An explicit file takes precedence. Mixing a file with per-field command-line overrides is rejected. A config file selects profile and state independently of inherited environment defaults. Keep it private to your Windows account. Keep compatibility aliases enabled when using workspace_cleanup for AGY task binding or Codex Stop hooks. The check and finish actions clean up eligible tabs without launching a browser. A standalone hook cannot verify cleanup without a broker. Inspect its warning and the preserved list for unfinished submissions. For inspection alone use inventory. See SKILL_V2.md for host templates.
 
-## Background windows and submission safety in 2.0.1
+## Recovery and interaction in 2.0.5
+
+- Use `browser_status` to attach to a verified running browser without starting Chrome. Check `browser_attached`, `reattaching` and `detached_reason`. Detached tabs can reattach independently. Use `navigate` with `action=reload` for a crashed tab only when safe. Authoritative inventory expires missing leases in the current generation and retains dirty history and submission barriers.
+- Input has three stages. Before dispatch, `dispatched=false` means input was withheld. Once dispatch starts, `dispatched=true` prevents replay. Best-effort observation reports `post_state` as `present`, `element_gone`, `navigated`, `target_closed` or `dialog_opened`. Verify the actual outcome separately, including after a readback mismatch or unknown result.
+- Alerts close automatically. Use `assert_no_dialog` to fail a plan step on an alert. Confirm and prompt default to dismissal. For one authorized act or navigation, `dialog_policy` can specify `{"accept_confirm_contains":"expected text"}` for a matching confirm only, or `{"mode":"defer"}` for manual confirmation or prompt input. Never override beforeunload dismissal or use a policy for work submissions. A closed dialog clears the wait even if its handling outcome remains unknown.
+- Check `opener_id`, `session_state` and `last_dialog` in tab listings. Wait for `popup_opened` on the opener, then `target_closed` on the child. A compact snapshot keeps masked controls, landmark and heading roles and bounded text. Request `compact=true` or inspect `mode=compact` after automatic fallback on large pages.
+
+## Popup handling in 2.0.4
+
+Automatically attached pages acknowledge Chromium startup before domain initialization, including an opener left waiting after an early popup close. Explicit debugger waits are preserved. The opener is never clicked again. Popups remain unowned and login or consent stays with the user.
+
+## Background windows and submission safety in 2.0.2
 
 The broker starts Neo without its automatic window. Opening the first page creates a minimized window and subsequent background tabs share it. A list request can therefore return zero pages. Plain text fills avoid focus and dispatch replacement input events. Use type for controls that require actual keystrokes. Keep drafts open if the page does not confirm a save.
 
@@ -24,7 +38,11 @@ The broker starts Neo without its automatic window. Opening the first page creat
 3. The service must reject missing keys, bind the key to the authenticated principal, action and payload, and atomically persist a unique receipt with the effect. Concurrent retries must return the same receipt. Reject changed payloads and retain receipts for the retry horizon. The declaration alone cannot prove a server implements this.
 4. Verify the receipt key, object ID and body digest or use a unique DOM readback. Reconcile uncertain writes without clicking again. If support is missing the command reports ORIGIN_IDEMPOTENCY_REQUIRED before clicking. A blocked or uncertain request after clicking can report NEEDS_RECONCILIATION.
 
-Never substitute a raw click or a new key to bypass a refusal. Sites that lack this contract can still be read and edited. Leave their final submission to a separately verified, site-specific flow.
+### Explicitly authorized external submissions
+
+Choose the flow before starting a submission. Keep the atomic contract mandatory for work_item submit and run_plan work_submit on trusted supporting endpoints. Never switch methods or issue a new key to retry a refused or uncertain dispatch.
+
+For ordinary web apps without atomic-v1, such as Gmail, use a site-specific one-shot flow only with explicit user authorization covering the account, recipients, exact content, attachments and sending scope. Verify those details and the current draft in the page immediately before dispatch. Stop on any mismatch. Perform exactly one act click on a uniquely verified send control or one act press with a site-supported shortcut such as Control+Enter. Verify the outcome in the UI and the matching sent item. On timeout, disconnection, missing confirmation or contradictory evidence, preserve the draft and reconcile first. Never automatically repeat the action or try the other method. This path cannot guarantee server-side deduplication.
 
 ## Source and build
 

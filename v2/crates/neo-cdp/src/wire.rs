@@ -3,10 +3,69 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+mod dialog;
+mod dispatch;
+mod history;
+use dispatch::Dispatch;
+pub(super) use dispatch::SessionState;
+// The actor and the WebSocket writer race at the timeout boundary. Whichever
+// claims or seals first determines whether this input can still reach CDP.
+#[derive(Clone, Default)]
+pub(super) struct Sent(Arc<std::sync::atomic::AtomicU8>);
+impl Sent {
+    const WRITING: u8 = 1;
+    const SENT: u8 = 2;
+    const SEALED: u8 = 4;
+
+    fn claim(&self) -> bool {
+        self.0
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |s| (s & Self::SEALED == 0).then_some(s | Self::WRITING),
+            )
+            .is_ok()
+    }
+    pub(super) fn sent(&self) {
+        let _ = self.0.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |s| Some((s & Self::SEALED) | Self::SENT),
+        );
+    }
+    pub(super) fn seal(&self) -> (bool, bool) {
+        let s = self
+            .0
+            .fetch_or(Self::SEALED, std::sync::atomic::Ordering::SeqCst);
+        (s & Self::SENT != 0, s & Self::WRITING != 0)
+    }
+}
+#[cfg(test)]
+#[test]
+fn input_timeout_cannot_be_followed_by_late_dispatch() {
+    let marker = Sent::default();
+    assert_eq!(marker.seal(), (false, false));
+    assert!(!marker.claim());
+    let marker = Sent::default();
+    assert!(marker.claim());
+    assert_eq!(marker.seal(), (false, true));
+    marker.sent();
+    assert!(!marker.claim());
+    let marker = Sent::default();
+    assert!(marker.claim());
+    marker.sent();
+    assert!(marker.claim());
+    marker.sent();
+    assert_eq!(marker.seal(), (true, false));
+    assert!(!marker.claim());
+}
 type Reply = oneshot::Sender<Result<Value>>;
 #[derive(Default, Clone)]
 pub struct Page {
     pub id: String,
+    pub state: SessionState,
+    pub opener_id: Option<String>,
+    attach: Arc<Mutex<()>>,
     pub downloads: Vec<Download>,
     pub download_seq: u64,
     pub sent: u64,
@@ -22,9 +81,15 @@ pub struct Page {
     pub gate: Arc<tokio::sync::RwLock<()>>,
     pub dialog_pending: bool,
     pub dialog: u64,
+    pub last_dialog: Value,
+    pub blocked: Value,
+    pub policy: dialog::Policy,
+    pub popup_cursor: Arc<std::sync::atomic::AtomicU64>,
+    pub navigation: u64,
     pub dispatch_us: u64,
     pub cancel_ms: f64,
     pub load: u64,
+    pub same_doc: u64,
     pub requests: BTreeMap<String, String>,
     pub responses: Vec<(u64, String, u64)>,
     pub chooser: u64,
@@ -63,45 +128,59 @@ impl Submission {
 pub type Tree = BTreeMap<String, Page>;
 #[derive(Clone)]
 pub struct Link {
-    tx: mpsc::Sender<(Value, Reply)>,
+    tx: mpsc::Sender<(Value, Reply, Option<Sent>)>,
     pub tree: watch::Receiver<Tree>,
+    pub state: watch::Sender<Tree>,
+    pub destroyed: watch::Receiver<u64>,
+    history: watch::Sender<history::History>,
     pub lost: watch::Receiver<bool>,
 }
 impl Link {
     pub async fn connect(socket: &str) -> Result<Self> {
         let (ws, _) = timeout(Duration::from_secs(2), connect_async(socket)).await??;
         let (mut sink, mut source) = ws.split();
-        let (tx, mut rx) = mpsc::channel::<(Value, Reply)>(256);
+        let (tx, mut rx) = mpsc::channel::<(Value, Reply, Option<Sent>)>(256);
         let (state, tree) = watch::channel(Tree::new());
         let (dead, lost) = watch::channel(false);
+        let (notify, destroyed) = watch::channel(0u64);
+        let link = Self {
+            tx,
+            tree,
+            state: state.clone(),
+            lost,
+            destroyed,
+            history: watch::channel(history::History::default()).0,
+        };
+        let history = link.history.clone();
+        let weak = link.tx.downgrade();
+        let init_tree = link.tree.clone();
+        let init_lost = link.lost.clone();
+        let init_destroyed = link.destroyed.clone();
         tokio::spawn(async move {
-            let mut pending = HashMap::<u64, Reply>::new();
-            let mut dialogs = HashMap::<u64, (String, Instant, u64)>::new();
-            let mut seq = 0u64;
+            let mut out = Dispatch::default();
             loop {
-                let mut queue = vec![];
+                let mut marker = None;
                 tokio::select! {
                   req=rx.recv()=>{
-                     let Some((v,send))=req else{break};
-                     pending.retain(|_,s| !s.is_closed());
-                     pending.insert(seq+1,send);queue.push(v);
+                     let Some((v,send,mark))=req else{break};
+                     if let Some(flag)=&mark && (send.is_closed() || !flag.claim()){continue}
+                     marker=mark;
+                     out.enqueue(v,Some(send));
                   }
                   data=source.next()=>{
-                     let received=Instant::now();
+
                      let Some(Ok(msg))=data else{break};
                      if msg.is_close(){break}
                      if !msg.is_text(){continue}
                      let Ok(v)=serde_json::from_slice::<Value>(&msg.into_data())else{break};
                      if let Some(id)=v["id"].as_u64(){
-                        if let Some((sid,start,dispatch_us))=dialogs.remove(&id){
+                        if let Some((sid,start,dispatch_us))=out.dialogs.remove(&id){
                           state.send_modify(|t|if let Some(p)=t.values_mut().find(|p|p.session==sid){
-                              p.dialog_pending=v.get("error").is_some();p.dispatch_us=dispatch_us;p.cancel_ms=if v.get("error").is_none(){start.elapsed().as_secs_f64()*1000.0}else{-1.0};
-                              p.dialog+=1;
+                              p.ack_dialog(v.get("error").is_none());p.dispatch_us=dispatch_us;p.cancel_ms=if v.get("error").is_none(){start.elapsed().as_secs_f64()*1000.0}else{-1.0};
+
                           })
                         }
-                        if let Some(send)=pending.remove(&id){
-                           let _=send.send(if v.get("error").is_some(){Err(anyhow::anyhow!("CDP_REJECTED"))}else{Ok(v["result"].clone())});
-                        }
+                        out.resolve(id,&v);
                         continue;
                      }
                      let sid=v["sessionId"].as_str().unwrap_or_default();
@@ -112,18 +191,58 @@ impl Link {
                          let Some(id)=info["targetId"].as_str()else{continue};
                          let kind=info["type"].as_str().unwrap_or_default();
                          if !matches!(kind,"page"|"iframe"){continue}
+                         let attached=data["sessionId"].as_str().filter(|_| method=="Target.attachedToTarget");
                          state.send_modify(|t|{
                              let p=t.entry(id.to_owned()).or_default();
                              p.id=id.into();p.kind=kind.to_owned();
+                             if let Some(o)=info["openerId"].as_str(){
+                                if p.opener_id.is_none()&&kind=="page"&&method!="Target.targetInfoChanged"{
+                                  history.send_modify(|h|h.record(id,Some(o),&clean(info["url"].as_str().unwrap_or_default())));
+                                }
+                                p.opener_id=Some(o.into());
+                             }
                              p.url=clean(info["url"].as_str().unwrap_or_default());
-                             if let Some(s)=data["sessionId"].as_str(){
-                                p.session=s.to_owned();p.parent=sid.to_owned();
-                                queue.extend([json!({"sessionId":s,"method":"Page.enable"}),json!({"sessionId":s,"method":"Network.enable"}),json!({"sessionId":s,"method":"Target.setAutoAttach","params":auto()})]);
+                             if let Some(s)=attached {
+                                if p.session!=s{out.fail(&p.session,"SESSION_DETACHED");}
+                                p.session=s.to_owned();p.parent=sid.to_owned();p.dialog_pending=false;
+                                p.state=SessionState::Initializing;
                              }
                          });
+                         if let Some(s)=attached && let Some(tx)=weak.upgrade(){
+                            Self{tx,history:history.clone(),tree:init_tree.clone(),state:state.clone(),lost:init_lost.clone(),destroyed:init_destroyed.clone()}.initialize(id.into(),s.into(),kind=="page");
+                         }
                        }
-                       "Target.targetDestroyed"=>state.send_modify(|t|{t.remove(data["targetId"].as_str().unwrap_or_default());}),
-                       "Target.detachedFromTarget"=>state.send_modify(|t|{for p in t.values_mut(){if p.session==data["sessionId"]{p.session.clear()}}}),
+                       "Page.navigatedWithinDocument"=>state.send_modify(|t|{
+                           if let Some(p)=data["frameId"].as_str().and_then(|id|t.get_mut(id)) && p.session==sid {
+                               p.same_doc=p.same_doc.saturating_add(1);
+                               p.url=clean(data["url"].as_str().unwrap_or_default());
+                           }
+                       }),
+                       "Target.targetDestroyed"=>{
+                         if let Some(id)=data["targetId"].as_str(){
+                          state.send_modify(|t|{
+                            if let Some(p)=t.remove(id){out.fail(&p.session,"TARGET_CLOSED")}
+                          });
+                          history.send_modify(|h|h.record(id,None,""));notify.send_modify(|n|*n=n.wrapping_add(1));
+                         }
+                       }
+                       "Inspector.targetCrashed"|"Target.targetCrashed"|"Target.detachedFromTarget"=>{
+                         let detach=method=="Target.detachedFromTarget";
+                         let key=if detach {data["sessionId"].as_str().unwrap_or_default()}else{sid};
+                         state.send_modify(|t|{
+                            for p in t.values_mut(){
+                               if if method=="Target.targetCrashed" { data["targetId"]!=p.id }else{key.is_empty()||p.session!=key}{continue}
+                               if detach {
+                                  out.fail(&p.session,"SESSION_DETACHED");
+                                  p.session.clear();
+                                  if p.state!=SessionState::Crashed {p.state=SessionState::Detached;}
+                               }else{
+                                  p.state=SessionState::Crashed;
+                                  out.fail(&p.session,"TARGET_CRASHED");
+                               }
+                            }
+                         });
+                       }
                        "Fetch.requestPaused"=>{
                           let allow=state.borrow().values().find(|p|p.session==sid)
                               .and_then(|p|p.submission.lock().ok().map(|mut slot|
@@ -131,7 +250,7 @@ impl Link {
                               .unwrap_or(false);
                           let mut params=json!({"requestId":data["requestId"]});
                           if !allow { params["errorReason"]=json!("BlockedByClient"); }
-                          queue.push(json!({"sessionId":sid,"method":if allow {"Fetch.continueRequest"} else {"Fetch.failRequest"},"params":params}));
+                          out.enqueue(json!({"sessionId":sid,"method":if allow {"Fetch.continueRequest"} else {"Fetch.failRequest"},"params":params}),None);
                        }
                        "Browser.downloadWillBegin"=>state.send_modify(|t|{
                           if let Some(p)=t.get_mut(data["frameId"].as_str().unwrap_or_default())&&let Some(id)=data["guid"].as_str(){
@@ -148,10 +267,22 @@ impl Link {
                           }
                        }),
                        "Page.javascriptDialogOpening"=>{
-                          state.send_modify(|t|if let Some(p)=t.values_mut().find(|v|v.session==sid){p.dialog_pending=true;});
-                          dialogs.insert(seq+1,(sid.into(),received,0));
-                          queue.push(json!({"sessionId":sid,"method":"Page.handleJavaScriptDialog","params":{"accept":false}}));
+                          let mut accept=Some(false);
+                          state.send_modify(|t|if let Some(p)=t.values_mut().find(|v|v.session==sid){
+                              accept=p.open_dialog(data);
+                          });
+                          if let Some(accept)=accept{
+                             out.enqueue(json!({"sessionId":sid,"method":"Page.handleJavaScriptDialog","params":{"accept":accept}}),None);
+                          }
                        }
+                       "Page.javascriptDialogClosed"=>state.send_modify(|t|{
+                           if !sid.is_empty() && let Some(p)=t.values_mut().find(|v|v.session==sid){
+                              p.dialog_closed();
+                           }
+                       }),
+                       "Page.frameStartedNavigating"|"Page.frameNavigated"=>state.send_modify(|t|{
+                           if let Some(p)=t.values_mut().find(|v|v.session==sid)&&(data["frameId"]==p.id||data["frame"]["id"]==p.id){p.navigation+=1;}
+                       }),
                        "Page.lifecycleEvent"|"Page.loadEventFired"|"Page.fileChooserOpened"|"Network.responseReceived"|"Network.requestWillBeSent"|"Network.loadingFailed"=>state.send_modify(|t|{
                          if let Some(p)=t.values_mut().find(|p|p.session==sid){
                              match method{
@@ -187,9 +318,8 @@ impl Link {
                      }
                   }
                 }
-                for mut v in queue {
-                    seq += 1;
-                    v["id"] = json!(seq);
+                for v in std::mem::take(&mut out.batch) {
+                    let seq = v["id"].as_u64().unwrap_or_default();
                     if sink
                         .send(Message::Text(v.to_string().into()))
                         .await
@@ -198,14 +328,17 @@ impl Link {
                         dead.send_replace(true);
                         return;
                     }
-                    if let Some((_, start, sent)) = dialogs.get_mut(&seq) {
+                    if let Some(flag) = marker.take() {
+                        flag.sent();
+                    }
+                    if let Some((_, start, sent)) = out.dialogs.get_mut(&seq) {
                         *sent = start.elapsed().as_micros() as u64;
                     }
                 }
             }
             dead.send_replace(true);
         });
-        Ok(Self { tx, tree, lost })
+        Ok(link)
     }
     pub async fn send(&self, sid: &str, method: &str, args: Value) -> Result<Value> {
         let seconds = match method {
@@ -220,6 +353,16 @@ impl Link {
         self.timed(sid, method, args, seconds).await
     }
     pub async fn timed(&self, sid: &str, method: &str, args: Value, seconds: u64) -> Result<Value> {
+        self.tracked(sid, method, args, seconds, None).await
+    }
+    pub(super) async fn tracked(
+        &self,
+        sid: &str,
+        method: &str,
+        args: Value,
+        seconds: u64,
+        mark: Option<Sent>,
+    ) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
         let mut v = json!({"method":method,"params":args});
         if !sid.is_empty() {
@@ -227,31 +370,215 @@ impl Link {
         }
         timeout(Duration::from_secs(seconds), async {
             self.tx
-                .send((v, tx))
+                .send((v, tx, mark))
                 .await
                 .map_err(|_| anyhow::anyhow!("DISCONNECTED"))?;
-            rx.await?
+            rx.await.context("SESSION_DETACHED")?
         })
-        .await?
+        .await
+        .context("CDP_TIMEOUT")?
     }
     pub async fn wait<T>(&self, ms: u64, mut f: impl FnMut(&Tree) -> Option<T>) -> Result<T> {
         let mut state = self.tree.clone();
+        let mut lost = self.lost.clone();
         timeout(Duration::from_millis(ms), async {
             loop {
                 if let Some(t) = f(&state.borrow_and_update()) {
                     return anyhow::Ok(t);
                 }
-                state.changed().await?;
+                if *lost.borrow() {
+                    bail!("SESSION_DETACHED")
+                }
+                tokio::select! {
+                    v=state.changed()=>v?,
+                    _=lost.changed()=>bail!("SESSION_DETACHED")
+                }
             }
         })
         .await?
     }
-    pub async fn ready(&self, id: &str) -> Result<Page> {
-        self.wait(2400, |t| {
-            t.get(id).filter(|p| !p.session.is_empty()).cloned()
+    // In-memory observers have no CDP request ID. Bind them to the same
+    // session as the caller, so a replacement cannot satisfy an old observer.
+    pub(super) async fn wait_session<T>(
+        &self,
+        p: &Page,
+        ms: u64,
+        mut f: impl FnMut(&Tree) -> Option<T>,
+    ) -> Result<T> {
+        self.wait(ms, |tree| {
+            let why = match tree.get(&p.id) {
+                None => Some("TARGET_CLOSED"),
+                Some(q) if q.state == SessionState::Crashed => Some("TARGET_CRASHED"),
+                Some(q) if q.session != p.session || q.state == SessionState::Detached => {
+                    Some("SESSION_DETACHED")
+                }
+                _ => None,
+            };
+            match why {
+                Some(code) => Some(Err(anyhow::anyhow!(code))),
+                None => f(tree).map(Ok),
+            }
+        })
+        .await?
+    }
+    fn initialize(&self, id: String, sid: String, page: bool) {
+        let link = self.clone();
+        tokio::spawn(async move {
+            // Dispatch together: Chromium may hold domain ACKs until startup is released.
+            let init = tokio::try_join!(
+                link.send(&sid, "Page.enable", json!({})),
+                link.send(&sid, "Target.setAutoAttach", auto()),
+                async {
+                    if page {
+                        link.send(&sid, "Network.enable", json!({})).await?;
+                    }
+                    Ok(())
+                },
+                link.send(&sid, "Inspector.enable", json!({})),
+                link.send(&sid, "Runtime.runIfWaitingForDebugger", json!({}))
+            );
+            link.state.send_modify(|tree| {
+                if let Some(p) = tree.get_mut(&id)
+                    && p.session == sid
+                    && p.state == SessionState::Initializing
+                {
+                    p.state = if init.is_ok() {
+                        SessionState::Ready
+                    } else {
+                        SessionState::Detached
+                    };
+                }
+            });
+        });
+    }
+    pub(super) async fn reload_crashed(&self, p: &Page) -> Result<Page> {
+        let _lock = p.attach.lock().await;
+        let id = &p.id;
+        let current = self
+            .tree
+            .borrow()
+            .get(id)
+            .cloned()
+            .context("TARGET_CLOSED")?;
+        ensure!(current.state == SessionState::Crashed, "SESSION_DETACHED");
+        // Reattaching to a dead renderer can replay its crash notification and
+        // abort the reload itself. Use the surviving browser-side agent first.
+        // Never replay a reload on a lost ACK. Require a new document load.
+        let sid = if current.session.is_empty() {
+            let v = self
+                .send(
+                    "",
+                    "Target.attachToTarget",
+                    json!({"targetId":id,"flatten":true}),
+                )
+                .await?;
+            let attached = req(&v, "sessionId")?.to_owned();
+            self.send(&attached, "Page.enable", json!({})).await?;
+            attached
+        } else {
+            current.session.clone()
+        };
+        let sent = self.send(&sid, "Page.reload", json!({})).await;
+        if let Err(e) = sent
+            && e.to_string() != "TARGET_CRASHED"
+        {
+            return Err(e);
+        }
+        self.wait(8000, |t| match t.get(id) {
+            None => Some(Err(anyhow::anyhow!("TARGET_CLOSED"))),
+            Some(q) if q.session != sid => Some(Err(anyhow::anyhow!("SESSION_DETACHED"))),
+            Some(q) if q.load > current.load => Some(Ok(())),
+            _ => None,
         })
         .await
-        .context("ATTACH_TIMEOUT")
+        .context("RELOAD_UNCONFIRMED")??;
+        self.send("", "Target.detachFromTarget", json!({"sessionId":sid}))
+            .await?;
+        self.wait(1000, |tree| {
+            tree.get(id).is_none_or(|q| q.session != sid).then_some(())
+        })
+        .await?;
+        self.state.send_modify(|t| {
+            if let Some(q) = t.get_mut(id)
+                && q.session.is_empty()
+                && q.state == SessionState::Crashed
+            {
+                q.state = SessionState::Detached;
+            }
+        });
+        drop(_lock);
+        self.ready(id).await
+    }
+    pub async fn ready(&self, id: &str) -> Result<Page> {
+        let first = self
+            .tree
+            .borrow()
+            .get(id)
+            .cloned()
+            .context("TARGET_CLOSED")?;
+        if first.state == SessionState::Ready {
+            return Ok(first);
+        }
+        let _lock = first.attach.lock().await;
+        let mut attempts = 0;
+        loop {
+            let p = self
+                .tree
+                .borrow()
+                .get(id)
+                .cloned()
+                .context("TARGET_CLOSED")?;
+            match p.state {
+                SessionState::Ready => return Ok(p),
+                SessionState::Crashed => bail!("TARGET_CRASHED"),
+                SessionState::Closing => bail!("TARGET_CLOSED"),
+                SessionState::Initializing => {
+                    self.wait(4700, |t| {
+                        t.get(id)
+                            .is_none_or(|v| v.state != SessionState::Initializing)
+                            .then_some(())
+                    })
+                    .await
+                    .context("ATTACH_TIMEOUT")?;
+                }
+                SessionState::Detached => {
+                    ensure!(
+                        attempts < 2 && !p.closing.load(std::sync::atomic::Ordering::SeqCst),
+                        "SESSION_DETACHED"
+                    );
+                    attempts += 1;
+                    sleep(Duration::from_millis(20 * attempts)).await;
+                    if !self
+                        .tree
+                        .borrow()
+                        .get(id)
+                        .is_some_and(|v| v.state == SessionState::Detached)
+                    {
+                        continue;
+                    }
+                    let reply = self
+                        .send(
+                            "",
+                            "Target.attachToTarget",
+                            json!({"targetId":id,"flatten":true}),
+                        )
+                        .await;
+                    if let Err(e) = reply {
+                        if attempts == 2 || e.to_string() == "TARGET_CLOSED" {
+                            return Err(e);
+                        }
+                    } else {
+                        let _ = self
+                            .wait(400, |t| {
+                                t.get(id)
+                                    .is_none_or(|v| v.state != SessionState::Detached)
+                                    .then_some(())
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
     }
     pub async fn watch_targets(&self) -> Result<()> {
         self.send("", "Target.setDiscoverTargets", json!({"discover":true}))
@@ -262,4 +589,67 @@ impl Link {
 }
 fn auto() -> Value {
     json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn initialization_requires_every_ack() -> Result<()> {
+        for page in [true, false] {
+            let (tx, mut rx) = mpsc::channel(10);
+            let page_info = Page {
+                id: "id".into(),
+                session: "original".into(),
+                state: SessionState::Initializing,
+                ..Default::default()
+            };
+            let (state, tree) = watch::channel(BTreeMap::from([("id".to_owned(), page_info)]));
+            let (_dead, lost) = watch::channel(false);
+            let link = Link {
+                tx,
+                state,
+                tree,
+                lost,
+                destroyed: watch::channel(0).1,
+                history: watch::channel(history::History::default()).0,
+            };
+            link.initialize("id".into(), "original".into(), page);
+            let mut acks = BTreeMap::new();
+            for _ in 0..if page { 5 } else { 4 } {
+                let (v, reply, _) = timeout(Duration::from_secs(1), rx.recv())
+                    .await?
+                    .context("missing command")?;
+                assert_eq!(v["sessionId"], "original");
+                acks.insert(req(&v, "method")?.to_string(), reply);
+            }
+            assert_eq!(acks.contains_key("Network.enable"), page);
+            for key in ["Page.enable", "Inspector.enable", "Target.setAutoAttach"] {
+                assert!(acks.contains_key(key));
+            }
+            let last = acks
+                .remove("Runtime.runIfWaitingForDebugger")
+                .context("missing resume")?;
+            for reply in acks.into_values() {
+                assert!(reply.send(Ok(json!({}))).is_ok())
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(link.tree.borrow()["id"].state, SessionState::Initializing);
+            if !page {
+                link.state.send_modify(|t| {
+                    if let Some(p) = t.get_mut("id") {
+                        p.state = SessionState::Crashed
+                    }
+                });
+            }
+            assert!(last.send(Ok(json!({}))).is_ok());
+            tokio::task::yield_now().await;
+            if page {
+                assert_eq!(link.ready("id").await?.state, SessionState::Ready)
+            } else {
+                assert_eq!(link.tree.borrow()["id"].state, SessionState::Crashed)
+            }
+        }
+        Ok(())
+    }
 }

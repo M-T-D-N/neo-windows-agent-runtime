@@ -1,12 +1,29 @@
 async a=>{
  const secret=e=>e.matches('input[type=password i],[autocomplete*="password" i],[autocomplete*="cc-" i],[autocomplete*="one-time-code" i]');
+ const sensitive=e=>secret(e)||!!e.closest('[autocomplete*="password" i],[autocomplete*="cc-" i],[autocomplete*="one-time-code" i]');
  const fields=[], roots=[document];
  for(const root of roots) for(const n of root.querySelectorAll('*')){
     if(n.shadowRoot)roots.push(n.shadowRoot);
-    if(n.matches('input,textarea,button,a,select,[contenteditable]:not([contenteditable="false" i]),[autocomplete]'))fields.push(n);
+    if(n.matches('input,textarea,button,a,select,[contenteditable]:not([contenteditable="false" i]),[autocomplete],[role="button" i],[role="link" i],[role="textbox" i],[role="menuitem" i],[role="tab" i],[role="checkbox" i],[role="combobox" i]'))fields.push(n);
  }
  const redact=s=>String(s??'').replace(/https?:\/\/[^\s/?#]*@/gi,'[masked]@').replace(/([?&#;](?:token|password|secret|code|key|api_key|access_token|refresh_token|[^=\s&#;]*%[\da-f]{2}[^=\s&#;]*)=)[^\s&#]+/gi,'$1[masked]');
  const text=n=>n?.isContentEditable&&n.childNodes.length===1&&n.firstChild.nodeName==="BR"?"":redact(n?.innerText??n?.textContent??'');
+ // A single BR in a block is an empty line placeholder. Chrome can
+ // mix bare text, nested blocks and explicit line breaks in one editor.
+ function lines(node){
+   const chunks=[]; let inline='';
+   for(const child of node.childNodes){
+     if(child.nodeType===3){inline+=child.data;continue}
+     if(child.nodeType!==1||child.hidden||getComputedStyle(child).display==='none')continue;
+     if(child.localName==='br'){inline+='\n';continue}
+     if(child.matches('div,p,li,blockquote,pre,section,article')){
+       if(inline){chunks.push(inline);inline=''}
+       chunks.push(lines(child));
+     }else inline+=lines(child);
+   }
+   if(inline)chunks.push(inline==='\n'?'':inline);
+   return chunks.join('\n');
+ }
  if(a.op==='sensitive')return {secret:fields.some(secret),frames:roots.reduce((n,r)=>n+r.querySelectorAll('iframe,frame').length,0)};
  function unique(node) {
    const root=node.getRootNode(), parts=[];
@@ -24,7 +41,9 @@ async a=>{
    return {text:content,elements:fields.map(e=>{
       let path=unique(e);
       for(let r=e.getRootNode();r.host;r=r.host.getRootNode())path=unique(r.host)+' >>> '+path;
-      return {ref:redact(path),role:redact(e.getAttribute('role')||e.localName),value:secret(e)?'[masked]':redact((e.matches('button,a')?text(e):(e.value??text(e))))}
+      const role=e.getAttribute('role')||e.localName;
+      const label=sensitive(e)?'[masked]':redact(['aria-label','data-tooltip','title'].map(k=>e.getAttribute(k)?.trim()).find(Boolean)||text(e).trim()||role.trim()||e.localName).slice(0,512);
+      return {ref:redact(path),role:redact(role),label,value:sensitive(e)?'[masked]':redact((e.matches('button,a')?text(e):(e.value??text(e))))}
    })};
  }
  if(a.op==='image'){
@@ -33,12 +52,35 @@ async a=>{
    await last.decode();return {width:last.complete?last.naturalWidth:0,count:imgs.length};
  }
  let root=document,e;
- for(const part of a.ref.split('>>>')){const matches=root.querySelectorAll(part.trim());if(matches.length!==1)return {not_clicked:true};e=matches[0];root=e.shadowRoot}
+ const fail=error=>({ok:false,not_clicked:true,error});
+ for(const part of a.ref.split('>>>')){
+    if(!root)return fail('ELEMENT_NOT_FOUND');
+    let matches;
+    try{matches=root.querySelectorAll(part.trim())}catch{return fail('INVALID_REF')}
+    if(!matches.length)return fail('ELEMENT_NOT_FOUND');
+    if(matches.length!==1)return fail('AMBIGUOUS_REF');
+    e=matches[0];root=e.shadowRoot;
+ }
+ if(sensitive(e))return fail('SENSITIVE_ELEMENT');
  if(a.op==='uploadKind')return e.matches('input[type=file i]')?'input':e.matches('button,[role=button],label,a')?'button':null;
- if(secret(e)||e.matches('input[type=file i]')||(a.kind==='click'&&e.matches(':disabled,[aria-disabled="true" i]')))return {not_clicked:true};
+ if(e.matches('input[type=file i]'))return fail('SENSITIVE_ELEMENT');
+ if(a.op!=='check' && e.closest(':disabled,[aria-disabled="true" i],[inert]'))return fail('ELEMENT_DISABLED');
+ if(a.op==='point'||a.op==='confirm'){
+    if(a.op==='point')e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+    const r=e.getBoundingClientRect(), style=getComputedStyle(e);
+    if(style.visibility!=='visible'||style.display==='none'||style.pointerEvents==='none'||!e.isConnected)return fail('ELEMENT_HIDDEN');
+    const x=(Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
+    const y=(Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
+    const outside=r.right<=0||r.bottom<=0||r.left>=innerWidth||r.top>=innerHeight;
+    if(a.op==='confirm'&&(globalThis.__neoPoint?.node!==e||globalThis.__neoPoint.x!==x||globalThis.__neoPoint.y!==y||outside||!r.width||!r.height))return fail('ELEMENT_CHANGED');
+    if(!r.width||!r.height||outside)return fail('ELEMENT_HIDDEN');
+    const hit=e.getRootNode().elementFromPoint(x,y);
+    if(!hit||!e.contains(hit))return fail('ELEMENT_OBSCURED');
+    globalThis.__neoPoint=a.op==='point'?{node:e,x,y}:null;
+    return {ok:true,x,y};
+ }
  if(a.op==='check'){
-    const raw=e.isContentEditable&&[...e.childNodes].every(n=>n.nodeType===1&&n.matches('p,div'))&&e.children.length?
-      [...e.children].map(n=>n.textContent).join('\n'):(e.matches('button,a')?text(e):(e.value??text(e)));
+    const raw=e.isContentEditable?lines(e):(e.matches('button,a')?text(e):(e.value??text(e)));
     return {value:redact(raw),counter:a.counter?Number(text(document.querySelector(a.counter))):null};
  }
  // Background fills should never grant transient user activation or focus
@@ -57,6 +99,9 @@ async a=>{
  else if(a.kind==='select'){e.value=a.value;for(const k of ['input','change'])e.dispatchEvent(new Event(k,{bubbles:true}))}
  else {
    e.focus({preventScroll:true});
+   const active=e.getRootNode().activeElement;
+   if(!active||(active!==e&&!e.contains(active)))return fail('ELEMENT_NOT_FOCUSABLE');
+   if(sensitive(active))return fail('SENSITIVE_ELEMENT');
    if(a.kind==='fill'){
      if(e.isContentEditable){const r=document.createRange();r.selectNodeContents(e);const s=getSelection();s.removeAllRanges();s.addRange(r)}
      else e.select()

@@ -19,12 +19,12 @@ if not __debug__:
 neo, folder, parent = [Path(a).resolve() for a in sys.argv[1:]]
 assert parent.parent == Path(os.environ["CARGO_TARGET_DIR"]).resolve().parent
 assert " " in parent.name and not parent.name.isascii()
-(archive,) = folder.glob("*.zip")
+(archive,) = (p for p in folder.glob("*.zip") if not p.name.endswith("-source.zip"))
 assert (
-    sums({archive.name: archive.read_bytes()}) == (folder / "SHA256SUMS").read_bytes()
+    sums({p.name: p.read_bytes() for p in folder.glob("*.zip")}) == (folder / "SHA256SUMS").read_bytes()
 )
 members = verify(archive)
-assert len(members) == 9
+assert len(members) == 10 and "open-neo.ps1" in members
 for needle in [b"/".join([b"X:", b"Users", b"test", b"path"]), str(uuid.uuid4()).encode(), b"ghp_" + b"Z" * 32]:
     for encoded in [needle, needle.decode().encode("utf-16le")]:
         try:

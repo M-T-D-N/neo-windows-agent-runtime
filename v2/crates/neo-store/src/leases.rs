@@ -111,6 +111,22 @@ impl Store {
         check_fields(url, dirty)?;
         self.change_lease(l, "active", url, dirty).await
     }
+    pub async fn expire_missing(&mut self, g: i64, missing: &[Lease]) -> Result<()> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let current: i64 = sqlx::query_scalar(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='browser_generation'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(current == g, "STALE_GENERATION");
+        for l in missing {
+            ensure!(l.generation == g, "STALE_GENERATION");
+            sqlx::query("UPDATE leases SET state='expired',updated_at_ms=? WHERE state='active' AND lease_id=? AND task_id=? AND target_id=? AND browser_generation=?")
+             .bind(now()).bind(&l.id).bind(&l.task).bind(&l.target).bind(g).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     pub async fn expire_lease(&mut self, l: &Lease) -> Result<()> {
         self.change_lease(l, "expired", &l.url, &l.dirty).await
     }
@@ -170,6 +186,32 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn expire_inventory_atomic() -> Result<()> {
+        let mut db = Store::open(Path::new(":memory:")).await?;
+        let g = db.browser_generation("test").await?;
+        let l = Lease {
+            id: "L1".into(),
+            task: "T".into(),
+            tier: "durable".into(),
+            work: Some("work".into()),
+            target: "T1".into(),
+            generation: g,
+            url: "about:blank".into(),
+            dirty: "dirty".into(),
+            state: "active".into(),
+        };
+        db.insert_lease(&l).await?;
+        let mut stale = l.clone();
+        stale.generation += 1;
+        assert!(db.expire_missing(g, &[l.clone(), stale]).await.is_err());
+        assert_eq!(db.live_leases(g).await?.len(), 1);
+        db.expire_missing(g, &[l]).await?;
+        let all = db.list_leases("T").await?;
+        assert_eq!(all[0].dirty, "dirty");
+        assert_eq!(all[0].state, "expired");
+        Ok(())
+    }
     #[tokio::test]
     async fn encoded_values_and_blank() -> Result<()> {
         let mut s = Store::open(Path::new(":memory:")).await?;

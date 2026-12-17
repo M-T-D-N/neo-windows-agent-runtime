@@ -18,8 +18,17 @@ impl Live {
         let mut cursor = root.responses.last().map_or(0, |v| v.0);
 
         for (index, step) in steps.iter().enumerate() {
+            let mut dispatched = false;
             let run = async {
                 let op = req(step, "op")?;
+                ensure!(
+                    step.get("dialog_policy").is_none()
+                        || matches!(
+                            op,
+                            "click" | "fill" | "press" | "type" | "select" | "navigate"
+                        ),
+                    "INVALID_DIALOG_POLICY"
+                );
                 let l = self.owner(&lease.id, &lease.task)?;
                 ensure!(
                     step.get("lease_id").is_none() && step.get("target_id").is_none(),
@@ -50,7 +59,8 @@ impl Live {
                     );
                 }
                 ensure!(
-                    live.dialog == root.dialog && !live.dialog_pending,
+                    (step["assert_no_dialog"] != true || live.dialog == root.dialog)
+                        && !live.dialog_pending,
                     "DIALOG_BLOCKED"
                 );
                 if matches!(
@@ -112,7 +122,22 @@ impl Live {
                     }
                     _ => bail!("INVALID_STEP"),
                 };
-                ensure!(result["code"] != "DIALOG_BLOCKED", "DIALOG_BLOCKED");
+                dispatched = result["dispatched"] == true;
+                if let Some(code) = result["code"].as_str() {
+                    bail!("{}", code)
+                }
+                if step["assert_no_dialog"] == true {
+                    ensure!(
+                        result.get("dialog").is_none()
+                            && self
+                                .link
+                                .tree
+                                .borrow()
+                                .get(&live.id)
+                                .is_none_or(|q| q.dialog == live.dialog && !q.dialog_pending),
+                        "DIALOG_BLOCKED"
+                    );
+                }
                 budget = budget
                     .checked_sub(serde_json::to_vec(&result)?.len())
                     .context("BYTE_BUDGET")?;
@@ -132,7 +157,7 @@ impl Live {
                     };
                     let diff = self.failure_diff(root, &lease.task).await;
                     return Ok(
-                        json!({"ok":false,"step_index":index,"completed_steps":results.len(),"code":reason,"snapshot_diff":diff}),
+                        json!({"ok":false,"dispatched":dispatched,"step_index":index,"completed_steps":results.len(),"code":reason,"snapshot_diff":diff}),
                     );
                 }
             }

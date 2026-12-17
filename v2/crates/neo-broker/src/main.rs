@@ -190,6 +190,11 @@ async fn router(
         }
         let mut v = store.summary(effective).await?;
         v["task_id"] = json!(effective);
+        if let Some(h) = hub
+            && let (Some(dst), Some(src)) = (v.as_object_mut(), h.status().as_object())
+        {
+            dst.extend(src.clone())
+        }
         v["bound"] = json!(!provisional || requested.is_some());
         v["closed"] = json!(0);
         v["cleanupVerified"] = json!(v["clean_ephemeral"] == 0);
@@ -197,6 +202,9 @@ async fn router(
     }
     let task = effective;
     let target = canonical(name);
+    if a.get("dialog_policy").is_some() && !matches!(target, "act" | "navigate") {
+        return Ok(err(id, -32602, "INVALID_DIALOG_POLICY"));
+    }
     if let Some(h) = hub {
         let cleanup = method == "session.drain_and_cleanup"
             || (compat && matches!(action, Some("check" | "finish")));
@@ -231,8 +239,17 @@ async fn router(
                 .await;
             return Ok(match result {
                 Ok(v) if v["ok"] == false => tool(id, v),
-                Ok(v) if v["code"] == "DIALOG_BLOCKED" => {
-                    let mut res = err(id, -32008, "DIALOG_BLOCKED");
+                Ok(v) if v.get("code").is_some() => {
+                    let tag = v["code"].as_str().unwrap_or("BROWSER_OPERATION_FAILED");
+                    let mut res = err(
+                        id,
+                        if tag.starts_with("DIALOG_") {
+                            -32008
+                        } else {
+                            -32007
+                        },
+                        tag,
+                    );
                     res["error"]["data"] = v;
                     res
                 }
@@ -258,6 +275,9 @@ async fn router(
                         tag,
                     );
                     res["error"]["data"]["code"] = json!(tag);
+                    if target == "act" {
+                        res["error"]["data"]["dispatched"] = json!(false)
+                    }
                     res
                 }
             });
@@ -288,12 +308,25 @@ async fn router(
     }
     match target {
         "browser_status" => {
+            if let Some(h) = hub {
+                h.try_attach_existing().await;
+            }
             let mut v = db.lock().await.summary(task).await?;
             v["pid"] = json!(std::process::id());
+            v["version"] = json!(env!("CARGO_PKG_VERSION"));
             if let Some(h) = hub
                 && let (Some(dst), Some(src)) = (v.as_object_mut(), h.status().as_object())
             {
                 dst.extend(src.clone())
+            }
+            if hub.is_none() {
+                v["browser_attached"] = json!(false);
+                v["reattaching"] = json!(false);
+                v["browser_pid"] = Value::Null;
+                v["browser_generation"] = Value::Null;
+                v["targets"] = json!(0);
+                v["crashed_targets"] = json!(0);
+                v["detached_reason"] = json!("NOT_CONFIGURED");
             }
             Ok(tool(id, v))
         }
@@ -318,15 +351,19 @@ async fn serve(
     let mut stop = quit.subscribe();
     let hello = tokio::select! {_=stop.wait_for(|v|*v)=>return Ok(()),v=timeout(DEADLINE,read(&mut p))=>v??};
     let admin = hello["client_kind"] == "admin";
-    let pid = verify_peer(
-        &p,
-        true,
-        if admin {
-            "neo-broker.exe"
-        } else {
-            "neo-shim.exe"
-        },
-    )?;
+    let (mut p, pid) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let pid = verify_peer(
+            &p,
+            true,
+            if admin {
+                "neo-broker.exe"
+            } else {
+                "neo-shim.exe"
+            },
+        )?;
+        Ok((p, pid))
+    })
+    .await??;
     ensure!(
         hello["shim_pid"] == pid && hello["protocol_ver"] == VERSION && hello["state"] == state_id,
         "peer mismatch"
@@ -436,8 +473,14 @@ fn request_drain(c: &Config, upgrade: bool) -> Result<Option<Pipe>> {
         Ok(None)
     }
 }
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<()> {
+    // Keep Win32 mutex acquisition/release and synchronous pipe setup on the same
+    // blocking thread. Connected clients run on the async workers.
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(run())).await?
+}
+async fn run() -> Result<()> {
     let cfg = Config::parse()?;
     if let Some(i) = env::args_os().position(|x| x == "--smoke") {
         let base = env::args_os()
@@ -487,6 +530,11 @@ async fn main() -> Result<()> {
     drop(lock);
     let (quit, mut rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
+    if let Some(h) = hub.clone() {
+        tasks.spawn(async move {
+            h.try_attach_existing().await;
+        });
+    }
     loop {
         tokio::select! {biased;
          _=rx.wait_for(|v|*v)=>break,

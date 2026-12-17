@@ -13,6 +13,7 @@ import tomllib
 root = Path(__file__).resolve().parents[1]
 files = [
     "install.ps1",
+    "open-neo.ps1",
     "switch-browser.ps1",
     "codex.toml.template",
     "agy-mcp.json.template",

@@ -3,6 +3,8 @@ name="neo-cdp"
 version.workspace=true
 edition.workspace=true
 publish.workspace=true
+[features]
+lifecycle-fixture=[]
 [lints]
 workspace=true
 [dependencies]

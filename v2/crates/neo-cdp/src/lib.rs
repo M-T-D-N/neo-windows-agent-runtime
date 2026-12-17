@@ -1,3 +1,4 @@
+mod reconcile;
 mod smoke;
 pub use smoke::smoke;
 mod actions;
@@ -21,20 +22,21 @@ use tokio::{
     time::{sleep, timeout},
 };
 use uuid::Uuid;
-use wire::{Link, Page};
+use wire::{Link, Page, SessionState};
 type Db = Arc<Mutex<Store>>;
 fn clean(raw: &str) -> String {
     if raw == "about:blank" {
         return raw.into();
     }
     let Ok(mut u) = url::Url::parse(raw) else {
-        return String::new();
+        return "about:blank".into();
     };
     if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().is_none_or(|h| h.contains(['&', ';']))
         || u.set_password(None).is_err()
         || u.set_username("").is_err()
     {
-        return String::new();
+        return "about:blank".into();
     }
     let query = u
         .query()
@@ -43,7 +45,7 @@ fn clean(raw: &str) -> String {
         .filter(|f| {
             let key = f.split('=').next().unwrap_or_default();
             !key.is_empty()
-                && !key.contains('%')
+                && !key.contains(['%', '@', '\\'])
                 && !matches!(
                     key.to_ascii_lowercase().as_str(),
                     "token"
@@ -60,7 +62,25 @@ fn clean(raw: &str) -> String {
         .join("&");
     u.set_query((!query.is_empty()).then_some(&query));
     u.set_fragment(None);
-    u.to_string()
+    // SQLite treats ; and & as query boundaries even in paths. Encode
+    // literal path separators there, not in the navigation request.
+    // Don't turn matrix-style secrets into an encoded path which evades the
+    // lease query guard. Neither the path nor its query is needed in this case.
+    if u.path()
+        .split([';', '&'])
+        .skip(1)
+        .any(|part| part.contains('='))
+    {
+        return "about:blank".into();
+    }
+    if u.path().contains([';', '&']) {
+        u.set_path(&u.path().replace(';', "%3B").replace('&', "%26"));
+    }
+    let safe = u.as_str().replace('@', "%40").replace('\\', "%5C");
+    if safe.len() > 65536 || safe.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return "about:blank".into();
+    }
+    safe
 }
 fn req<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().context("INVALID_PARAMS")
@@ -84,6 +104,7 @@ struct Live {
     leases: watch::Sender<BTreeMap<String, Lease>>,
     labels: watch::Sender<BTreeMap<String, String>>,
     parking: Mutex<()>,
+    closing_ids: watch::Sender<std::collections::HashSet<String>>,
     first_window: Mutex<()>,
 }
 pub struct Hub {
@@ -92,6 +113,7 @@ pub struct Hub {
     current: watch::Sender<Option<Arc<Live>>>,
     start: Mutex<()>,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    reason: watch::Sender<&'static str>,
 }
 impl Hub {
     pub fn configured(db: &Db) -> Result<Option<Arc<Self>>> {
@@ -102,14 +124,48 @@ impl Hub {
                 current: watch::channel(None).0,
                 start: Mutex::new(()),
                 watcher: Mutex::new(None),
+                reason: watch::channel("NOT_ATTACHED").0,
             })
         }))
     }
     pub fn status(&self) -> Value {
         if let Some(s) = self.active() {
-            json!({"browser_attached":true,"browser_generation":s.g,"browser_pid":s.pid,"targets":s.link.tree.borrow().len()})
+            let tree = s.link.tree.borrow();
+            json!({"browser_attached":true,"browser_generation":s.g,"browser_pid":s.pid,"targets":tree.len(),"crashed_targets":tree.values().filter(|p|p.state==SessionState::Crashed).count(),"reattaching":false,"detached_reason":null})
         } else {
-            json!({"browser_attached":false,"reattaching":self.current.borrow().is_some()})
+            json!({"browser_attached":false,"reattaching":self.current.borrow().is_some(),"browser_pid":null,"browser_generation":null,"targets":0,"crashed_targets":0,"detached_reason":*self.reason.borrow()})
+        }
+    }
+    pub async fn try_attach_existing(self: &Arc<Self>) {
+        if self.active().is_some() {
+            return;
+        }
+        let _guard = self.start.lock().await;
+        if self.active().is_some() {
+            return;
+        }
+        let port = self.cfg.root.join("DevToolsActivePort");
+        let found = tokio::task::spawn_blocking(move || port.try_exists()).await;
+        if !matches!(found, Ok(Ok(true))) {
+            self.reason.send_replace(if matches!(found, Ok(Ok(false))) {
+                "NO_ENDPOINT"
+            } else {
+                "ENDPOINT_UNAVAILABLE"
+            });
+            return;
+        }
+        match self.attach().await {
+            Ok(s) => self.publish(s).await,
+            Err(e) => {
+                self.reason.send_replace(match e.to_string().as_str() {
+                    "NO_LISTENER" => "NO_LISTENER",
+                    "INVALID_ENDPOINT" => "INVALID_ENDPOINT",
+                    "PROCESS_MISSING" => "PROCESS_MISSING",
+                    "WRONG_IMAGE" => "WRONG_IMAGE",
+                    "IDENTITY_CHANGED" => "IDENTITY_CHANGED",
+                    _ => "ATTACH_FAILED",
+                });
+            }
         }
     }
     fn active(&self) -> Option<Arc<Live>> {
@@ -123,16 +179,21 @@ impl Hub {
         let identity = tokio::task::spawn_blocking(move || cfg.identify()).await??;
         let link = Link::connect(&identity.socket).await?;
         let version = link.send("", "Browser.getVersion", json!({})).await?;
-        ensure!(
-            version["product"].is_string() && self.cfg.identify()? == identity,
-            "IDENTITY_CHANGED"
-        );
-        let downloads = self.cfg.root.join("neo-downloads");
-        std::fs::create_dir_all(&downloads)?;
-        ensure!(
-            downloads.canonicalize()?.parent() == Some(self.cfg.root.as_path()),
-            "BAD_DOWNLOAD_DIR"
-        );
+        let cfg = self.cfg.clone();
+        let (downloads, identity) = tokio::task::spawn_blocking(move || -> Result<_> {
+            ensure!(
+                version["product"].is_string() && cfg.identify()? == identity,
+                "IDENTITY_CHANGED"
+            );
+            let downloads = cfg.root.join("neo-downloads");
+            std::fs::create_dir_all(&downloads)?;
+            ensure!(
+                downloads.canonicalize()?.parent() == Some(cfg.root.as_path()),
+                "BAD_DOWNLOAD_DIR"
+            );
+            Ok((downloads, identity))
+        })
+        .await??;
         link.send("","Browser.setDownloadBehavior",json!({"behavior":"allowAndName","eventsEnabled":true,"downloadPath":downloads.to_string_lossy().trim_start_matches(r"\\?\")})).await?;
         link.watch_targets().await?;
         let db = self.db.upgrade().context("DRAINING")?;
@@ -146,7 +207,8 @@ impl Hub {
             .into_iter()
             .map(|l| (l.id.clone(), l))
             .collect();
-        Ok(Arc::new(Live {
+        drop(s);
+        let live = Arc::new(Live {
             downloads,
             link,
             pid: identity.id,
@@ -155,10 +217,14 @@ impl Hub {
             labels: watch::channel(BTreeMap::new()).0,
             parking: Mutex::new(()),
             first_window: Mutex::new(()),
-        }))
+            closing_ids: watch::channel(Default::default()).0,
+        });
+        live.reconcile(&db).await?;
+        Ok(live)
     }
     async fn publish(self: &Arc<Self>, s: Arc<Live>) {
         let mut lost = s.link.lost.clone();
+        let mut destroyed = s.link.destroyed.clone();
         self.current.send_replace(Some(s));
         let weak = Arc::downgrade(self);
         let mut watcher = self.watcher.lock().await;
@@ -168,24 +234,38 @@ impl Hub {
         }
         *watcher = Some(tokio::spawn(async move {
             loop {
-                let _ = lost.wait_for(|v| *v).await;
+                tokio::select! {
+                  biased;
+                  _=async {let _=lost.wait_for(|v|*v).await;}=>{},
+                  Ok(())=destroyed.changed()=>{
+                    let Some(h)=weak.upgrade() else {break};
+                    if let (Some(s),Some(db))=(h.active(),h.db.upgrade()) && s.reconcile(&db).await.is_err(){eprintln!("target reconciliation deferred");}
+                    continue;
+                  }
+                }
                 let Some(h) = weak.upgrade() else { break };
-                let _gate = h.start.lock().await;
+                h.reason.send_replace("DISCONNECTED");
                 let mut next = None;
                 for delay in [300, 600, 1200, 2000] {
                     sleep(Duration::from_millis(delay)).await;
+                    let _gate = h.start.lock().await;
                     if h.active().is_some() {
                         return;
                     }
                     if let Ok(s) = h.attach().await {
-                        next = Some(s);
+                        next = Some((s, _gate));
                         break;
                     }
                 }
-                let Some(s) = next else {
+                let Some((s, _gate)) = next else {
+                    let _gate = h.start.lock().await;
+                    if h.active().is_some() {
+                        return;
+                    }
                     h.current.send_replace(None);
                     break;
                 };
+                destroyed = s.link.destroyed.clone();
                 lost = s.link.lost.clone();
                 h.current.send_replace(Some(s));
             }
@@ -209,8 +289,16 @@ impl Hub {
         }
         let port = self.cfg.root.join("DevToolsActivePort");
         let mut stale = None;
-        if port.try_exists()? {
-            let original = std::fs::read(&port)?;
+        let path = port.clone();
+        if let Some(original) = tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok(if path.try_exists()? {
+                Some(std::fs::read(path)?)
+            } else {
+                None
+            })
+        })
+        .await??
+        {
             match self.attach().await {
                 Ok(s) => {
                     self.publish(s.clone()).await;
@@ -231,12 +319,32 @@ impl Hub {
         let pid = tokio::task::spawn_blocking(move || cfg.restart_if_idle(stale)).await??;
         eprintln!("dedicated browser pid={pid}");
         timeout(Duration::from_secs(10), async {
-            while !port.exists() {
-                sleep(Duration::from_millis(15)).await
+            let path = Arc::new(port);
+            loop {
+                let file = path.clone();
+                if tokio::task::spawn_blocking(move || file.try_exists()).await?? {
+                    return anyhow::Ok(());
+                }
+                sleep(Duration::from_millis(15)).await;
             }
         })
-        .await?;
-        let s = self.attach().await?;
+        .await??;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let s = loop {
+            match self.attach().await {
+                Ok(s) => {
+                    ensure!(s.pid == pid, "IDENTITY_CHANGED");
+                    break s;
+                }
+                Err(e)
+                    if matches!(e.to_string().as_str(), "NO_LISTENER" | "INVALID_ENDPOINT")
+                        && Instant::now() < deadline =>
+                {
+                    sleep(Duration::from_millis(50)).await
+                }
+                Err(e) => return Err(e),
+            }
+        };
         self.publish(s.clone()).await;
         Ok(s)
     }
@@ -271,6 +379,7 @@ impl Hub {
             let mut closed = 0;
             let active = self.cleanup_live(&db, task).await?;
             if let Some(s) = &active {
+                s.reconcile(&db).await?;
                 let candidates = db.lock().await.summary(task).await?;
                 for id in candidates["eligible_ids"]
                     .as_array()
@@ -296,6 +405,10 @@ impl Hub {
             return Ok(v);
         }
         let s = self.live().await?;
+        ensure!(
+            a.get("dialog_policy").is_none() || matches!(op, "act" | "navigate"),
+            "INVALID_DIALOG_POLICY"
+        );
         if op == "extract_many" {
             return s.extract_many(a).await;
         }
@@ -323,7 +436,7 @@ impl Live {
        let l=by_target.get(id.as_str());
        let owner=match l{Some(l) if l.task==task=>"mine",Some(_)=>"other_task",None=>"unmanaged"};
        if scope=="mine"&&owner!="mine"{return None}
-       let mut row=json!({"target_id":id,"ownership":owner,"lease_id":l.map(|v|&v.id),"url":p.url,"label":null,"work_key":null});
+       let mut row=json!({"opener_id":p.opener_id,"session_state":format!("{:?}",p.state).to_ascii_lowercase(),"last_dialog":p.last_dialog,"target_id":id,"ownership":owner,"lease_id":l.map(|v|&v.id),"url":p.url,"label":null,"work_key":null});
        if let Some(l)=l && owner=="mine"{
          row["label"]=json!(labels.get(&l.id));row["work_key"]=json!(l.work);row["tier"]=json!(l.tier);row["dirty"]=json!(l.dirty);
        }
@@ -349,6 +462,9 @@ impl Live {
         }
         let v = self.link.send("", "Target.createTarget", options).await?;
         let id = req(&v, "targetId")?.to_owned();
+        self.link
+            .wait(2400, |t| t.contains_key(&id).then_some(()))
+            .await?;
         self.link.ready(&id).await?;
         Ok(id)
     }
@@ -358,6 +474,9 @@ impl Live {
         let work = a["work_key"].as_str().map(String::from);
         let tier = a["tier"].as_str().unwrap_or("ephemeral");
         ensure!(matches!(tier, "ephemeral" | "durable"), "INVALID_PARAMS");
+        if work.is_some() {
+            self.reconcile(db).await?;
+        }
         if let Some(w) = &work
             && let Some(l) = self
                 .leases
@@ -447,6 +566,11 @@ impl Live {
                     .clone(),
                 _ => bail!("INVALID_PARAMS"),
             };
+            if op == "wait_event"
+                && matches!(a["event"].as_str(), Some("popup_opened" | "target_closed"))
+            {
+                return self.link.lifecycle(&target, a).await;
+            }
             let p = self
                 .link
                 .tree
@@ -474,6 +598,22 @@ impl Live {
         ensure!(a.get("target_id").is_none(), "LEASE_REQUIRED");
         let id = req(a, "lease_id")?;
         let prior = self.owner(id, task)?;
+        if op == "navigate" && a["action"] == "reload" {
+            let crashed = self
+                .link
+                .tree
+                .borrow()
+                .get(&prior.target)
+                .filter(|p| p.state == SessionState::Crashed)
+                .cloned();
+            if let Some(p) = crashed {
+                let _guard = p.gate.write().await;
+                let lease = self.owner(id, task)?;
+                let after = self.link.reload_crashed(&p).await?;
+                self.mark(db, &lease, &after.url, &lease.dirty).await?;
+                return Ok(json!({"navigated":true,"recovered":true}));
+            }
+        }
         let p = self.link.ready(&prior.target).await?;
         let _guard = p.gate.write().await;
         let l = self.owner(id, task)?;
@@ -494,7 +634,6 @@ impl Live {
                 self.close(db, &l, &page).await
             }
             "run_plan" => self.plan(db, &l, &page, a).await,
-            "transfer" if a["action"] == "download" => self.download(&page, a).await,
             "navigate" => self.navigate(db, &l, &page, a).await,
             _ => self.action(db, &l, &page, op, a).await,
         }
@@ -503,6 +642,71 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn cleaned_urls_round_trip() -> Result<()> {
+        let mut db = Store::open(std::path::Path::new(":memory:")).await?;
+        for (i, raw) in [
+            "",
+            "a",
+            "about:blank",
+            "about:srcdoc",
+            "chrome-error://chromewebdata/",
+            "chrome://settings",
+            "blob:https://x/a",
+            "data:text/plain,x",
+            "file:///a",
+            "javascript:void(0)",
+            "https://x/@user",
+            "https://x/?email=a@b.com",
+            "https://a:b@x/?q=文",
+            "https://x/?%74oken=a",
+            "https://x/?@=x",
+            "https://x/?a\\b=y",
+            "https://x/a;b&c%20",
+            "https://x/%40",
+            "https://x/?secret=A#token",
+            "https://x/?q=한글",
+            "http://[::1]:80/a",
+            "https://x/?a=@&b=@",
+            "https://x/?a=%09&b=1",
+            "http://x/\0",
+            "https://x/?q=%ED%95%9C",
+            "https://x/?access_token=1;code=a",
+            "https://x/?API_KEY=bad",
+            "https://x/;token=a",
+            "https://x/?a?b&c",
+            "https://x&token=v/",
+            "https://x;key=y/",
+            "https://x/?x=\\x",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let url = clean(raw);
+            if i < 10 {
+                assert_eq!(url, "about:blank")
+            }
+            assert_eq!(clean(&url), url);
+            let l = Lease {
+                id: format!("L-{i}"),
+                task: "task".into(),
+                tier: "ephemeral".into(),
+                work: None,
+                target: format!("T{i}"),
+                generation: 1,
+                url,
+                dirty: "clean".into(),
+                state: "active".into(),
+            };
+            db.insert_lease(&l).await?;
+            db.update_lease(&l, &l.url, "dirty").await?;
+        }
+        assert_eq!(
+            clean("https://x/@user?email=a@b.com"),
+            "https://x/%40user?email=a%40b.com"
+        );
+        Ok(())
+    }
     #[test]
     fn safe_query() {
         assert_eq!(

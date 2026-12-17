@@ -1199,7 +1199,9 @@ def main():
             ]
         )
         try:
-            wait(lambda: db.exists() or broker.poll() is not None)
+            # SQLite opens before the broker starts listening.
+            pipe = "\\\\.\\pipe\\" + name
+            wait(lambda: ct.windll.kernel32.WaitNamedPipeW(pipe, 10) or broker.poll() is not None)
             if broker.poll() is not None:
                 raise RuntimeError("broker startup")
             c = Client()

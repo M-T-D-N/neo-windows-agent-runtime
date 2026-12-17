@@ -86,10 +86,10 @@ impl Shim {
             .stderr(Stdio::null())
             .creation_flags(0x08000000)
             .spawn()?;
-        while start.elapsed() < Duration::from_millis(150) {
+        while start.elapsed() < Duration::from_millis(2000) {
             match self
                 .cfg
-                .connect_wait(Duration::from_millis(150).saturating_sub(start.elapsed()))
+                .connect_wait(Duration::from_millis(2000).saturating_sub(start.elapsed()))
             {
                 Ok(f) => return self.attach(f, single),
                 Err(e) if matches!(e.raw_os_error(), Some(2 | 231)) => {

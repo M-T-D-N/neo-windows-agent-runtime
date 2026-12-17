@@ -17,6 +17,7 @@ impl Live {
         let event = req(a, "event")?;
         let goal = a["url_contains"].as_str().unwrap_or_default();
         match event {
+            "popup_opened" | "target_closed" => self.link.lifecycle(&p.id, a).await,
             "selector_visible" | "dom_stable" => {
                 let selector = a["selector"].as_str().or_else(|| a["ref"].as_str());
                 ensure!(
@@ -36,7 +37,7 @@ impl Live {
                 ensure!(lo >= 100 && lo <= hi && hi <= 599, "INVALID_PARAMS");
                 let result = self
                     .link
-                    .wait(ms, |t| {
+                    .wait_session(p, ms, |t| {
                         t.get(&p.id)
                             .filter(|v| v.session == p.session)?
                             .responses
@@ -58,7 +59,7 @@ impl Live {
                 ensure!((1..=MAX_DOWNLOAD).contains(&cap), "INVALID_LIMIT");
                 let result = self
                     .link
-                    .wait(ms, |tree| {
+                    .wait_session(p, ms, |tree| {
                         let current = tree.get(&p.id).filter(|x| x.session == p.session)?;
                         terminal(current, p.download_seq, goal)
                     })
@@ -83,15 +84,12 @@ impl Live {
             _ => bail!("INVALID_EVENT"),
         }
     }
-    pub(super) async fn download(&self, p: &Page, a: &Value) -> Result<Value> {
+    pub(super) async fn download(&self, p: &Page, a: &Value, sent: &wire::Sent) -> Result<Value> {
         let mut request = a.clone();
         request["event"] = json!("download_done");
         request["kind"] = json!("click");
         req(a, "ref")?;
-        ensure!(
-            self.js(p, "act", &request).await?["ok"] == true,
-            "ELEMENT_UNAVAILABLE"
-        );
+        self.trusted_click(p, &request, sent).await?;
         self.wait_event(p, &request, None).await
     }
 }
