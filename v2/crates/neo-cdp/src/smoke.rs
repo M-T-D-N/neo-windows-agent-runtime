@@ -176,6 +176,14 @@ async fn popup_actions(live: &Live, root: &Page) -> Result<()> {
         let child = live.link.ready(&id).await?;
         live.link.send(&child.session,"Page.setDocumentContent",json!({"frameId":id,"html":r#"<button id=hit onclick="if(event.isTrusted)window.close()">Close</button><input id=field onkeydown="if(event.isTrusted&&event.ctrlKey&&event.key==='Enter')window.close()">"#})).await?;
         let child = live.link.ready(&id).await?;
+        let start = live
+            .link
+            .send(
+                &child.session,
+                "Page.startScreencast",
+                json!({"format":"png","maxWidth":64,"maxHeight":64}),
+            )
+            .await?;
         let v = live.interaction(&child, &child, "act", &a).await?;
         ensure!(
             v["dispatched"] == true && v["ok"] == true && v["post_state"] == "target_closed",
@@ -188,6 +196,18 @@ async fn popup_actions(live: &Live, root: &Page) -> Result<()> {
                 && rows.iter().any(|q| q["targetId"] == root.id),
             "popup inventory"
         );
+        // Use the actual closed session so layout, viewport cleanup and
+        // screencast cleanup all fail. The first error must survive.
+        let failure = live
+            .capture_frame(&child, Ok(start))
+            .await
+            .err()
+            .context("unexpected capture")?;
+        ensure!(
+            failure.to_string() == "LAYOUT_FAILED",
+            "masked capture error {failure}"
+        );
+        println!("UNWIND_OK {failure}");
         println!("POPUP_OK {}", req(&a, "kind")?);
     }
     Ok(())

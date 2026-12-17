@@ -118,6 +118,70 @@ impl Live {
         }
         wrap(&current, summary)
     }
+    async fn scoped_ax(&self, p: &Page, selector: &Value) -> Result<Value> {
+        let ctx = self.world(p, None).await?;
+        let expr = format!(
+            "({})({})",
+            include_str!("page.js"),
+            json!({"op":"scope","root_selector":selector})
+        );
+        let node = self
+            .link
+            .send(
+                &p.session,
+                "Runtime.evaluate",
+                json!({"expression":expr,"contextId":ctx,"awaitPromise":true}),
+            )
+            .await?;
+        let obj = req(&node["result"], "objectId")?;
+        let result = if node["result"]["subtype"] == "node" {
+            self.link
+                .send(&p.session, "DOM.describeNode", json!({"objectId":obj}))
+                .await
+        } else {
+            Err(anyhow::anyhow!("DOCUMENT_CHANGED"))
+        };
+        let _ = self
+            .link
+            .send(&p.session, "Runtime.releaseObject", json!({"objectId":obj}))
+            .await;
+        let backend = result?["node"]["backendNodeId"]
+            .as_u64()
+            .context("DOCUMENT_CHANGED")?;
+        // queryAXTree may wait for a compositor update in minimized windows.
+        // Keep only nodes reachable from the selected backend before budgeting.
+        let mut tree = self
+            .link
+            .send(
+                &p.session,
+                "Accessibility.getFullAXTree",
+                json!({"frameId":p.frame_id()}),
+            )
+            .await?;
+        let nodes = tree["nodes"].as_array_mut().context("AX_MISSING")?;
+        let by_id: BTreeMap<_, _> = nodes
+            .iter()
+            .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
+            .collect();
+        let mut stack: Vec<_> = nodes
+            .iter()
+            .filter(|n| n["backendDOMNodeId"] == backend)
+            .collect();
+        let mut keep = std::collections::BTreeSet::new();
+        while let Some(n) = stack.pop() {
+            if keep.insert(req(n, "nodeId")?.to_owned())
+                && let Some(children) = n["childIds"].as_array()
+            {
+                stack.extend(
+                    children
+                        .iter()
+                        .filter_map(|id| by_id.get(id.as_str()?).copied()),
+                );
+            }
+        }
+        nodes.retain(|n| n["nodeId"].as_str().is_some_and(|id| keep.contains(id)));
+        Ok(tree)
+    }
     pub(super) async fn snapshot(&self, p: &Page, task: &str, a: &Value) -> Result<Value> {
         let mode = a["mode"].as_str().unwrap_or("full");
         ensure!(matches!(mode, "full" | "diff"), "INVALID_PARAMS");
@@ -125,15 +189,35 @@ impl Live {
         self.link
             .send(&p.session, "Accessibility.enable", json!({}))
             .await?;
-        let (ax, mut dom, frames) = tokio::try_join!(
-            self.link.send(
-                &p.session,
-                "Accessibility.getFullAXTree",
-                json!({"frameId":p.frame_id()})
-            ),
-            self.js(p, "snapshot", a),
-            self.frame_summary(p)
-        )?;
+        let (ax, mut dom, frames) = if let Some(selector) = a.get("root_selector") {
+            let mut dom = self.js(p, "snapshot", a).await?;
+            if dom["ok"] == false {
+                Self::available(&dom)?;
+            }
+            let indexes = dom["frameIndexes"].take();
+            if let Some(map) = dom.as_object_mut() {
+                map.remove("frameIndexes");
+            }
+            let ax = self.scoped_ax(p, selector).await?;
+            let mut frames = json!([]);
+            if let Some(indices) = indexes.as_array().filter(|v| !v.is_empty()) {
+                frames = self.frame_summary(p).await?;
+                if let Some(items) = frames.as_array_mut() {
+                    items.retain(|f| indices.contains(&f["index"]));
+                }
+            }
+            (ax, dom, frames)
+        } else {
+            tokio::try_join!(
+                self.link.send(
+                    &p.session,
+                    "Accessibility.getFullAXTree",
+                    json!({"frameId":p.frame_id()})
+                ),
+                self.js(p, "snapshot", a),
+                self.frame_summary(p)
+            )?
+        };
         dom["frames"] = frames;
         ensure!(self.document(p).await? == before, "DOCUMENT_CHANGED");
         let ax_bytes = serde_json::to_vec(&ax)?.len();
@@ -211,7 +295,9 @@ impl Live {
             previous = Some(id);
         }
         let mut cache = p.cache.lock().await;
-        let scope = if p.parents.is_empty() {
+        let scope = if let Some(selector) = a.get("root_selector") {
+            json!([task, p.frame_id(), selector]).to_string()
+        } else if p.parents.is_empty() {
             task.to_owned()
         } else {
             format!("{task}:{}", p.frame_id())

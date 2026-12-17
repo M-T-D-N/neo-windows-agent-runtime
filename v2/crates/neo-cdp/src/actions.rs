@@ -1,3 +1,4 @@
+mod capture;
 pub(crate) mod frames;
 mod interaction;
 mod keys;
@@ -45,6 +46,29 @@ pub(super) fn wait_for_dom(a: &Value) -> Result<bool> {
     };
     Ok(dom)
 }
+pub(super) struct Capture {
+    op: &'static str,
+    dest: Option<capture::Destination>,
+}
+impl Capture {
+    pub(super) async fn prepare(a: &Value) -> Result<Self> {
+        let (op, ext) = match req(a, "format")? {
+            "pdf" => ("Page.printToPDF", "pdf"),
+            "screenshot" => ("Page.captureScreenshot", "png"),
+            _ => bail!("INVALID_PARAMS"),
+        };
+        let dest = if let Some(path) = a.get("path") {
+            let raw = path.as_str().context("INVALID_PATH")?.to_owned();
+            Some(
+                tokio::task::spawn_blocking(move || capture::Destination::check(raw, ext))
+                    .await??,
+            )
+        } else {
+            None
+        };
+        Ok(Self { op, dest })
+    }
+}
 fn upload_files(paths: Vec<Value>) -> Result<(Vec<String>, Value)> {
     let mut files = vec![];
     let mut expected = vec![];
@@ -60,6 +84,28 @@ fn upload_files(paths: Vec<Value>) -> Result<(Vec<String>, Value)> {
         expected.push(json!({"name":name,"bytes":path.metadata()?.len()}));
     }
     Ok((files, Value::Array(expected)))
+}
+fn finish_capture(
+    result: Result<Value>,
+    clear: Result<Value>,
+    stop: Result<Value>,
+) -> Result<Value> {
+    let value = result?;
+    clear.context("VIEWPORT_RESET_FAILED")?;
+    stop.context("SCREENCAST_STOP_FAILED")?;
+    Ok(value)
+}
+fn finish_upload(result: Result<Value>, reset: Result<Value>) -> Result<Value> {
+    let value = result?;
+    if let Err(e) = reset
+        && !matches!(
+            e.to_string().as_str(),
+            "TARGET_CLOSED" | "SESSION_DETACHED" | "FRAME_DETACHED"
+        )
+    {
+        return Err(e);
+    }
+    Ok(value)
 }
 fn norm(s: &str) -> String {
     s.replace('\u{a0}', " ")
@@ -82,7 +128,7 @@ impl Live {
         self.in_world(p, context, expression, gesture, seconds)
             .await
     }
-    async fn world(&self, p: &Page, frame: Option<&str>) -> Result<u64> {
+    pub(super) async fn world(&self, p: &Page, frame: Option<&str>) -> Result<u64> {
         let frame =
             if let Some(id) = frame.or_else(|| (!p.parents.is_empty()).then(|| p.frame_id())) {
                 id.to_owned()
@@ -123,7 +169,7 @@ impl Live {
         self.js_in(p, context, op, a).await
     }
     async fn js_in(&self, p: &Page, context: u64, op: &str, a: &Value) -> Result<Value> {
-        let params = json!({"op":op,"ref":a["ref"],"value":a["value"],"kind":a["kind"],"counter":a["counter"],"images":a["images"],"delta_x":a["delta_x"],"delta_y":a["delta_y"]});
+        let params = json!({"op":op,"root_selector":a["root_selector"],"ref":a["ref"],"value":a["value"],"kind":a["kind"],"counter":a["counter"],"images":a["images"],"delta_x":a["delta_x"],"delta_y":a["delta_y"]});
         self.in_world(
             p,
             context,
@@ -222,6 +268,30 @@ impl Live {
     async fn navigate_inner(&self, db: &Db, l: &Lease, p: &Page, a: &Value) -> Result<Value> {
         let dom = wait_for_dom(a)?;
         let (op, params) = match req(a, "action")? {
+            action @ ("back" | "forward") => {
+                ensure!(a.get("url").is_none(), "INVALID_PARAMS");
+                let history = self
+                    .link
+                    .send(&p.session, "Page.getNavigationHistory", json!({}))
+                    .await?;
+                let i = history["currentIndex"]
+                    .as_u64()
+                    .context("NO_HISTORY_ENTRY")?;
+                let index = if action == "back" {
+                    i.checked_sub(1)
+                } else {
+                    i.checked_add(1)
+                }
+                .context("NO_HISTORY_ENTRY")?;
+                let entry = history["entries"]
+                    .get(index as usize)
+                    .context("NO_HISTORY_ENTRY")?;
+                valid_url(req(entry, "url")?)?;
+                (
+                    "Page.navigateToHistoryEntry",
+                    json!({"entryId":entry["id"].as_i64().context("NO_HISTORY_ENTRY")?}),
+                )
+            }
             "reload" => ("Page.reload", json!({})),
             "goto" => {
                 let url = req(a, "url")?;
@@ -291,7 +361,8 @@ impl Live {
         }
         // Compare the committed main frame with a fresh isolated-world probe.
         // A script redirect can replace the loader returned by Page.navigate.
-        let url = timeout(Duration::from_secs(15), async {
+        let history = op == "Page.navigateToHistoryEntry";
+        let (url, same_document) = timeout(Duration::from_secs(15), async {
             loop {
                 let q = self
                     .link
@@ -299,18 +370,25 @@ impl Live {
                         t.get(&p.id)
                             .filter(|q| {
                                 q.denied_since(p).is_some()
+                                    || (history
+                                        && q.same_doc > p.same_doc
+                                        && q.committed == p.committed)
                                     || (q.committed > p.committed
-                                        && if dom {
-                                            q.dom_loaded > q.dom_at_commit
-                                        } else {
-                                            q.load > q.load_at_commit
-                                        })
+                                        && ((history && q.restored)
+                                            || if dom {
+                                                q.dom_loaded > q.dom_at_commit
+                                            } else {
+                                                q.load > q.load_at_commit
+                                            }))
                             })
                             .cloned()
                     })
                     .await?;
                 if q.denied_since(p).is_some() {
                     bail!("NAVIGATION_DENIED")
+                }
+                if history && q.committed == p.committed && q.same_doc > p.same_doc {
+                    return Ok((q.url.clone(), true));
                 }
                 let state = self.eval(&q, "document.readyState".into()).await;
                 match state {
@@ -333,7 +411,7 @@ impl Live {
                                     && frame.get("unreachableUrl").is_none(),
                                 "NAVIGATION_FAILED"
                             );
-                            return Ok(clean(raw));
+                            return Ok((clean(raw), false));
                         }
                     }
                     Err(e)
@@ -354,7 +432,11 @@ impl Live {
         self.mark(db, l, &url, &l.dirty)
             .await
             .context("NAVIGATION_LEASE")?;
-        Ok(json!({"navigated":true,"final_url":url}))
+        let mut result = json!({"navigated":true,"final_url":url});
+        if same_document {
+            result["same_document"] = json!(true);
+        }
+        Ok(result)
     }
     pub(super) async fn observe(
         &self,
@@ -363,10 +445,11 @@ impl Live {
         op: &str,
         a: &Value,
     ) -> Result<Value> {
-        if op == "capture" {
-            return self.capture(root, a).await;
-        }
         ensure!(matches!(op, "read" | "snapshot"), "INVALID_PARAMS");
+        ensure!(
+            a.get("root_selector").is_none_or(Value::is_string),
+            "INVALID_REF"
+        );
         // A local iframe can switch to an OOPIF between discovery and
         // createIsolatedWorld. Resolve the path again only for observations.
         let mut retries = 2;
@@ -391,6 +474,9 @@ impl Live {
             return self.snapshot(p, task, a).await;
         }
         let v = self.js(p, op, a).await?;
+        if v["ok"] == false {
+            Self::available(&v)?;
+        }
         if a["require_nonempty"] == true {
             ensure!(
                 v["text"].as_str().is_some_and(|s| !s.trim().is_empty()),
@@ -461,62 +547,80 @@ impl Live {
         ensure!(checked.len() as u64 == total + 1, "UNCHECKED_FRAME");
         Ok(checked)
     }
-    async fn capture(&self, p: &Page, a: &Value) -> Result<Value> {
+    pub(super) async fn capture_frame(&self, p: &Page, start: Result<Value>) -> Result<Value> {
+        // Both setting and clearing metrics may wait for a compositor
+        // acknowledgement. Always unwind both overrides, even on timeout.
+        let result = async {
+            start?;
+            let metrics = self.link.send(&p.session, "Page.getLayoutMetrics", json!({})).await.context("LAYOUT_FAILED")?;
+            let v = &metrics["cssLayoutViewport"];
+            let args=json!({"width":v["clientWidth"],"height":v["clientHeight"],"deviceScaleFactor":1,"mobile":false});
+            self.link.timed(&p.session, "Emulation.setDeviceMetricsOverride", args, 12).await.context("VIEWPORT_FAILED")?;
+            self.link.timed(&p.session, "Page.captureScreenshot", json!({}), 20).await.context("SCREENSHOT_FAILED")
+        }.await;
+        let clear = self
+            .link
+            .timed(
+                &p.session,
+                "Emulation.clearDeviceMetricsOverride",
+                json!({}),
+                12,
+            )
+            .await;
+        let stop = self
+            .link
+            .send(&p.session, "Page.stopScreencast", json!({}))
+            .await;
+        finish_capture(result, clear, stop)
+    }
+    pub(super) async fn capture(&self, a: &Value, request: Capture) -> Result<Value> {
+        let Capture { op, dest } = request;
+        let target = self.target(a)?;
+        let page = self
+            .link
+            .tree
+            .borrow()
+            .get(&target)
+            .filter(|v| v.kind == "page")
+            .cloned()
+            .context("TARGET_NOT_FOUND")?;
+        // Screencast state belongs to the whole session.
+        let _guard = page.gate.write().await;
+        let p = &self.link.ready(&target).await?;
         let before = self.safe_frames(p).await?;
-        let op = match req(a, "format")? {
-            "pdf" => "Page.printToPDF",
-            "screenshot" => "Page.captureScreenshot",
-            _ => bail!("INVALID_PARAMS"),
-        };
         // A window created minimized can lack a compositor frame entirely.
         // Request frames on this CDP session only. No frame is stored or acked.
         let v = if op == "Page.captureScreenshot" {
-            self.link
+            let start = self
+                .link
                 .send(
                     &p.session,
                     "Page.startScreencast",
                     json!({"format":"png","maxWidth":64,"maxHeight":64}),
                 )
-                .await?;
-            // Both setting and clearing metrics may wait for a compositor
-            // acknowledgement. Always unwind both overrides, even on timeout.
-            let result = async {
-                let metrics = self.link.send(&p.session, "Page.getLayoutMetrics", json!({})).await.context("LAYOUT_FAILED")?;
-                let v = &metrics["cssLayoutViewport"];
-                self.link.timed(&p.session, "Emulation.setDeviceMetricsOverride", json!({
-                    "width":v["clientWidth"],"height":v["clientHeight"],"deviceScaleFactor":1,"mobile":false
-                }), 12).await.context("VIEWPORT_FAILED")?;
-                self.link.timed(&p.session, op, json!({}), 20).await.context("SCREENSHOT_FAILED")
-            }.await;
-            let clear = self
-                .link
-                .timed(
-                    &p.session,
-                    "Emulation.clearDeviceMetricsOverride",
-                    json!({}),
-                    12,
-                )
                 .await;
-            let stop = self
-                .link
-                .send(&p.session, "Page.stopScreencast", json!({}))
-                .await;
-            clear.context("VIEWPORT_RESET_FAILED")?;
-            stop.context("SCREENCAST_STOP_FAILED")?;
-            result?
+            self.capture_frame(p, start).await?
         } else {
             self.link.timed(&p.session, op, json!({}), 20).await?
         };
         ensure!(before == self.safe_frames(p).await?, "FRAME_CHANGED");
         let data = req(&v, "data")?;
+        if let Some(dest) = dest {
+            let data = data.to_owned();
+            let format = req(a, "format")?.to_owned();
+            let saved =
+                tokio::task::spawn_blocking(move || dest.save(&format, STANDARD.decode(data)?))
+                    .await??;
+            return Ok(wrap(p, saved));
+        }
         let bytes = STANDARD.decode(data)?;
-        ensure!(bytes.len() < 2_800_000, "CAPTURE_TOO_LARGE");
+        capture::check_size(bytes.len(), false)?;
         Ok(wrap(
             p,
             json!({"format":a["format"],"bytes":bytes.len(),"data":data}),
         ))
     }
-    fn available(v: &Value) -> Result<()> {
+    pub(super) fn available(v: &Value) -> Result<()> {
         ensure!(
             v["ok"] == true,
             "{}",
@@ -668,8 +772,7 @@ impl Live {
                 .send(sid, "Runtime.releaseObject", json!({"objectId":obj}))
                 .await;
         }
-        reset?;
-        result
+        finish_upload(result, reset)
     }
     async fn upload_response(
         &self,
@@ -971,5 +1074,69 @@ impl Live {
             p,
             json!({"state":"VERIFIED","object":remote,"dispatched":a["action"]=="submit","reconciled":status.is_none()}),
         ))
+    }
+}
+
+#[cfg(test)]
+mod unwind_tests {
+    use super::*;
+    fn error(s: &'static str) -> Result<Value> {
+        Err(anyhow::anyhow!(s))
+    }
+    #[test]
+    fn capture_unwind_priority() {
+        assert_eq!(
+            finish_capture(
+                error("SCREENSHOT_FAILED"),
+                error("TARGET_CLOSED"),
+                error("SESSION_DETACHED")
+            )
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+            Some("SCREENSHOT_FAILED")
+        );
+        assert_eq!(
+            finish_capture(
+                Ok(json!(1)),
+                error("TARGET_CLOSED"),
+                error("SESSION_DETACHED")
+            )
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+            Some("VIEWPORT_RESET_FAILED")
+        );
+        assert_eq!(
+            finish_capture(Ok(json!(1)), Ok(Value::Null), error("TARGET_CLOSED"))
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("SCREENCAST_STOP_FAILED")
+        );
+    }
+    #[test]
+    fn upload_unwind_priority() -> Result<()> {
+        for code in [
+            "TARGET_CLOSED",
+            "SESSION_DETACHED",
+            "FRAME_DETACHED",
+            "CDP_TIMEOUT",
+        ] {
+            assert_eq!(
+                finish_upload(error("HTTP_FAILURE"), error(code))
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some("HTTP_FAILURE")
+            );
+            let r = finish_upload(Ok(json!({"http":201})), error(code));
+            if code == "CDP_TIMEOUT" {
+                assert!(r.is_err());
+            } else {
+                assert_eq!(r?["http"], 201);
+            }
+        }
+        Ok(())
     }
 }

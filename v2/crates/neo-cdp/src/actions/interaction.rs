@@ -276,6 +276,7 @@ impl Live {
             sent.sent();
             return Ok(result);
         }
+        let mut selected = None;
         if matches!(kind, "click" | "hover" | "dblclick") {
             self.trusted_click(p, a, sent).await?;
         } else {
@@ -304,7 +305,10 @@ impl Live {
             };
             Self::available(&v)?;
             if v["filled"] == true || kind == "select" {
-                sent.sent()
+                sent.sent();
+                if kind == "select" {
+                    selected = Some(req(&v, "selected")?.to_owned());
+                }
             } else if kind == "press" {
                 self.press(p, value, sent).await?
             } else if kind == "fill" && norm(value).is_empty() {
@@ -332,7 +336,7 @@ impl Live {
         }
         let actual = self.js(p, "check", a).await?;
         if matches!(kind, "fill" | "select") {
-            let expected = norm(req(a, "value")?);
+            let expected = norm(selected.as_deref().unwrap_or(req(a, "value")?));
             ensure!(
                 norm(req(&actual, "value")?) == expected,
                 "READBACK_MISMATCH"

@@ -36,7 +36,7 @@ impl Live {
             req(f, "securityOrigin")?.into(),
         ))
     }
-    fn target(&self, v: &Value) -> Result<String> {
+    pub(super) fn target(&self, v: &Value) -> Result<String> {
         match (v["target_id"].as_str(), v["lease_id"].as_str()) {
             (Some(id), None) => Ok(id.into()),
             (None, Some(id)) => Ok(self

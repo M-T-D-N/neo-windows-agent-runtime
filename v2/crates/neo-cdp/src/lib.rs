@@ -402,11 +402,15 @@ impl Hub {
             }
             return Ok(v);
         }
-        let s = self.live().await?;
         ensure!(
             a.get("dialog_policy").is_none() || matches!(op, "act" | "navigate"),
             "INVALID_DIALOG_POLICY"
         );
+        if op == "capture" {
+            let request = actions::Capture::prepare(a).await?;
+            return self.live().await?.capture(a, request).await;
+        }
+        let s = self.live().await?;
         if op == "extract_many" {
             return s.extract_many(a).await;
         }
@@ -582,7 +586,7 @@ impl Live {
             .context("LEASE_NOT_FOUND")
     }
     async fn invoke(&self, db: &Db, task: &str, op: &str, a: &Value) -> Result<Value> {
-        if matches!(op, "read" | "snapshot" | "capture" | "wait_event") {
+        if matches!(op, "read" | "snapshot" | "wait_event") {
             let target = match (a["target_id"].as_str(), a["lease_id"].as_str()) {
                 (Some(id), None) => id.to_owned(),
                 (None, Some(id)) => self
@@ -607,12 +611,6 @@ impl Live {
                 .filter(|v| v.kind == "page")
                 .cloned()
                 .context("TARGET_NOT_FOUND")?;
-            // Screencast is per session, so two captures cannot share it.
-            if op == "capture" {
-                let _guard = p.gate.write().await;
-                let root = self.link.ready(&target).await?;
-                return self.observe(&root, task, op, a).await;
-            }
             if op == "wait_event" {
                 let root = self.link.ready(&target).await?;
                 let page = self.frame(&root, a).await?;

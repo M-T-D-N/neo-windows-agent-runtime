@@ -2,7 +2,10 @@ use super::*;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
 mod dialog;
 mod dispatch;
 mod downloads;
@@ -94,6 +97,7 @@ pub struct Page {
     pub load: u64,
     pub dom_loaded: u64,
     pub committed: u64,
+    pub restored: bool,
     pub dom_at_commit: u64,
     pub load_at_commit: u64,
     pub document: String,
@@ -153,7 +157,15 @@ impl Link {
         Self::with_keepalive(socket, Duration::from_secs(15), Duration::from_secs(10)).await
     }
     async fn with_keepalive(socket: &str, period: Duration, grace: Duration) -> Result<Self> {
-        let (ws, _) = timeout(Duration::from_secs(2), connect_async(socket)).await??;
+        let (ws, _) = timeout(
+            Duration::from_secs(2),
+            connect_async_with_config(
+                socket,
+                Some(WebSocketConfig::default().max_frame_size(Some(64 << 20))),
+                false,
+            ),
+        )
+        .await??;
         let (mut sink, mut source) = ws.split();
         let (tx, mut rx) = mpsc::channel::<(Value, Reply, Option<Sent>)>(256);
         let (state, tree) = watch::channel(Tree::new());
@@ -315,6 +327,7 @@ impl Link {
                            if let Some(p)=t.values_mut().find(|v|v.session==sid)&&(data["frameId"]==p.id||data["frame"]["id"]==p.id){p.navigation+=1;
                              if method=="Page.frameNavigated" {
                                  p.committed+=1;
+                                 p.restored=data["type"]=="BackForwardCacheRestore";
                                  p.dom_at_commit=p.dom_loaded;
                                  p.load_at_commit=p.load;
                                  p.document=data["frame"]["loaderId"].as_str().unwrap_or_default().into();

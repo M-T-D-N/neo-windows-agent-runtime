@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.0
+# Neo Windows Agent Runtime 2.1.1
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -16,7 +16,10 @@ The installer writes one UTF-8 config.toml in the data directory. No host settin
 
 Use --config with an absolute file path or set NEO_CONFIG. An explicit file takes precedence. Mixing a file with per-field command-line overrides is rejected. A config file selects profile and state independently of inherited environment defaults. Keep it private to your Windows account. Keep compatibility aliases enabled when using workspace_cleanup for AGY task binding or Codex Stop hooks. The check and finish actions clean up eligible tabs without launching a browser. A standalone hook cannot verify cleanup without a broker. Inspect its warning and the preserved list for unfinished submissions. For inspection alone use inventory. See SKILL_V2.md for host templates.
 
-## Working with 2.1.0
+## Working with 2.1.1
+
+- For `capture` use a local absolute `path` ending in `.png` for screenshots or `.pdf` for PDF. The existing directory must be free of reparse points. An existing regular file is replaced atomically. Verify `path`, `bytes` and `sha256`. File output must be smaller than 50,000,000 bytes. Inline output must be smaller than 2,800,000 bytes. Sensitive pages remain blocked.
+- Scope `read` and `snapshot` to one element with `root_selector`. Use `>>>` between shadow roots. The returned references work in `act`. Each scope has a separate diff baseline. Use `navigate` with `back` or `forward` without a URL. Check `final_url` and page state after navigation. For `select` pass an enabled option's value or unique trimmed label. Values take priority.
 
 - Send only authorized files with `transfer(action="upload")`. Supply either `path` or a nonempty `paths` array. Use `verify_mode="files"` without an endpoint to check names, byte sizes and count in the input. Selection may trigger an immediate upload. `response` checks HTTP 2xx for an exact `endpoint` or a specific `endpoint_contains`. `image` requires an exact endpoint, HTTP 2xx and positive image width. Omitting the mode with an endpoint selects `image`.
 - For downloads from the page, a popup or an iframe, wait for `download_done` on the initiating tab. Match the URL when possible. Verify the byte count and SHA-256. Treat `file.suggested_filename` as a sanitized suggestion only.

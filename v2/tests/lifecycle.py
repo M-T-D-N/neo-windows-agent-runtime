@@ -20,7 +20,7 @@ def page(path):
           <button id=ask onclick="out.value=String(confirm('Save record? password: private-value'))">confirm</button>
           <button id=twice onclick="out.value=[confirm('Save 1'),confirm('Save 2')].join()">twice</button>
           <button id=prompted onclick="out.value=String(prompt('Enter OTP 123456'))">prompt</button>
-          <input id=reject oninput="this.value='changed'"><select id=sel><option>yes</option></select>
+          <input id=reject oninput="this.value='changed'"><select id=sel onchange="this.value='yes'"><option>yes</option><option>no</option></select>
           <script>
           const scenario=location.hash.slice(1);
           function fire(e){
@@ -150,6 +150,10 @@ def g4(c):
         return d
 
     allow = {"accept_confirm_contains":"Save"}
+    missing = c.raw("act", kind="select", ref="#sel", value="absent", lease_id=l)
+    assert missing["error"]["data"] == {"code":"OPTION_NOT_FOUND","dispatched":False}, missing
+    assert b.item_value(c,l,"#sel") == "yes"
+    # A real selection that the page reverts must still report a dispatched mismatch.
     for kind, ref in [("select", "#sel"),("fill", "#reject")]:
         failed = c.raw("act", kind=kind, ref=ref, value="no", lease_id=l)
         assert failed["error"]["data"] == {"code":"READBACK_MISMATCH","dispatched":True}, failed
@@ -202,7 +206,7 @@ def g4(c):
     assert item["last_dialog"]["handled"]=="deferred" and "private-value" not in str(item)
     b.stage("G4", beforeunload_denied=2, alert=True, navigate_alert=True, plan_failed=True, default_dismiss=True,
             matching=True,mismatch=True,once=True,prompt=True,work_item=True,deferred_ms=elapsed,
-            readback_errors_dispatched=2)
+            missing_option_withheld=True,readback_errors_dispatched=2)
 
 
 def g7(c):

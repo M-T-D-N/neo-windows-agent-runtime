@@ -458,7 +458,7 @@ fn request_drain(c: &Config, upgrade: bool) -> Result<Option<Pipe>> {
         let mut code = 259;
         unsafe {
             ensure!(
-                WaitForSingleObject(process, 65000) == WAIT_OBJECT_0
+                WaitForSingleObject(process, 75000) == WAIT_OBJECT_0
                     && GetExitCodeProcess(process, &mut code) != 0
                     && code == 0,
                 "drain not verified"
@@ -568,7 +568,7 @@ async fn run() -> Result<()> {
         eprintln!("drain started pid={}", std::process::id())
     }
     drop(server);
-    timeout(Duration::from_secs(55), async {
+    timeout(Duration::from_secs(65), async {
         while let Some(result) = tasks.join_next().await {
             result?;
         }

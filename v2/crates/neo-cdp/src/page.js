@@ -1,10 +1,35 @@
 async a=>{
  const secret=e=>e.matches('input[type=password i],[autocomplete*="password" i],[autocomplete*="cc-" i],[autocomplete*="one-time-code" i]');
  const sensitive=e=>secret(e)||!!e.closest('[autocomplete*="password" i],[autocomplete*="cc-" i],[autocomplete*="one-time-code" i]');
- const fields=[], roots=[document];
- for(const root of roots) for(const n of root.querySelectorAll('*')){
+ const fail=error=>({ok:false,not_clicked:true,error});
+ function resolve(ref){
+   let root=document,e;
+   if(typeof ref!=='string')return fail('INVALID_REF');
+   for(const part of ref.split('>>>')){
+     if(!root)return fail('ELEMENT_NOT_FOUND');
+     let matches;
+     try{matches=root.querySelectorAll(part.trim())}catch{return fail('INVALID_REF')}
+     if(!matches.length)return fail('ELEMENT_NOT_FOUND');
+     if(matches.length!==1)return fail('AMBIGUOUS_REF');
+     e=matches[0];root=e.shadowRoot;
+   }
+   return {node:e};
+ }
+ const scoped=a.root_selector!=null&&['read','snapshot','scope'].includes(a.op);
+ const selected=scoped?resolve(a.root_selector):{node:document};
+ if(!selected.node)return selected;
+ if(a.op==='scope')return selected.node;
+ const fields=[], roots=[selected.node],frameIndexes=[];
+ function visit(n){
     if(n.shadowRoot)roots.push(n.shadowRoot);
+    if(scoped&&n.matches('iframe,frame')){
+      for(let i=0;i<frames.length;i++)if(frames[i]===n.contentWindow)frameIndexes.push(i);
+    }
     if(n.matches('input,textarea,button,a,select,[contenteditable]:not([contenteditable="false" i]),[autocomplete],[role="button" i],[role="link" i],[role="textbox" i],[role="menuitem" i],[role="tab" i],[role="checkbox" i],[role="combobox" i]'))fields.push(n);
+ }
+ if(['read','snapshot','sensitive'].includes(a.op)){
+    if(scoped)visit(selected.node);
+    for(const root of roots)for(const n of root.querySelectorAll('*'))visit(n);
  }
  const redact=s=>String(s??'').replace(/https?:\/\/[^\s/?#]*@/gi,'[masked]@').replace(/([?&#;](?:token|password|secret|code|key|api_key|access_token|refresh_token|[^=\s&#;]*%[\da-f]{2}[^=\s&#;]*)=)[^\s&#]+/gi,'$1[masked]');
  const text=n=>n?.isContentEditable&&n.childNodes.length===1&&n.firstChild.nodeName==="BR"?"":redact(n?.innerText??n?.textContent??'');
@@ -37,8 +62,8 @@ async a=>{
    return parts.join(' > ');
  }
  if(a.op==='read'||a.op==='snapshot'){
-   const content=roots.map(r=>r.body?text(r.body):[...r.children].map(text).join(' ')).join('\n');
-   return {text:content,elements:fields.map(e=>{
+   const content=roots.map(r=>r instanceof Element?text(r):r.body?text(r.body):[...r.children].map(text).join(' ')).join('\n');
+   return {...(scoped&&a.op==='snapshot'?{frameIndexes}:{}),text:content,elements:fields.map(e=>{
       let path=unique(e);
       for(let r=e.getRootNode();r.host;r=r.host.getRootNode())path=unique(r.host)+' >>> '+path;
       const role=e.getAttribute('role')||e.localName;
@@ -51,22 +76,15 @@ async a=>{
    const last=imgs.at(-1);if(!last)return {};
    await last.decode();return {width:last.complete?last.naturalWidth:0,count:imgs.length};
  }
- let root=document,e;
- const fail=error=>({ok:false,not_clicked:true,error});
  const scroll=el=>{
    el.scrollBy({left:a.delta_x,top:a.delta_y,behavior:'instant'});
    return {ok:true,scroll_x:el.scrollLeft,scroll_y:el.scrollTop,scroll_height:el.scrollHeight,client_height:el.clientHeight};
  };
  if(a.op==='act'&&a.kind==='scroll'&&['window','document'].includes(a.ref))
     return scroll(document.scrollingElement);
- for(const part of a.ref.split('>>>')){
-    if(!root)return fail('ELEMENT_NOT_FOUND');
-    let matches;
-    try{matches=root.querySelectorAll(part.trim())}catch{return fail('INVALID_REF')}
-    if(!matches.length)return fail('ELEMENT_NOT_FOUND');
-    if(matches.length!==1)return fail('AMBIGUOUS_REF');
-    e=matches[0];root=e.shadowRoot;
- }
+ const resolved=resolve(a.ref);
+ if(!resolved.node)return resolved;
+ const e=resolved.node;
  if(sensitive(e))return fail('SENSITIVE_ELEMENT');
  if(a.op==='uploadKind')return e.matches('input[type=file i]')?'input':e.matches('button,[role=button],label,a')?'button':null;
  if(e.matches('input[type=file i]'))return fail('SENSITIVE_ELEMENT');
@@ -121,7 +139,18 @@ async a=>{
    return {ok:true,filled:true};
  }
  if(a.kind==='click')e.click();
- else if(a.kind==='select'){e.value=a.value;for(const k of ['input','change'])e.dispatchEvent(new Event(k,{bubbles:true}))}
+ else if(a.kind==='select'){
+   if(!(e instanceof HTMLSelectElement))return fail('ELEMENT_NOT_SELECT');
+   const options=Array.from(e.options).filter(o=>!o.disabled&&!o.closest('optgroup[disabled]'));
+   let matches=options.filter(o=>o.value===a.value);
+   if(!matches.length)matches=options.filter(o=>o.text.trim()===a.value);
+   if(!matches.length)return fail('OPTION_NOT_FOUND');
+   if(matches.length!==1)return fail('AMBIGUOUS_OPTION');
+   const opt=matches[0],selected=opt.value;
+   opt.selected=true;
+   for(const k of ['input','change'])e.dispatchEvent(new Event(k,{bubbles:true}));
+   return {ok:true,selected};
+ }
  else {
    e.focus({preventScroll:true});
    const active=e.getRootNode().activeElement;
