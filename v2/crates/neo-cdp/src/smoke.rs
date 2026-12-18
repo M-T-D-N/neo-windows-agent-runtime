@@ -184,7 +184,10 @@ async fn popup_actions(live: &Live, root: &Page) -> Result<()> {
                 json!({"format":"png","maxWidth":64,"maxHeight":64}),
             )
             .await?;
-        let v = live.interaction(&child, &child, "act", &a).await?;
+        let v = {
+            let _arm = child.policy.arm(&child.session, &Value::Null)?;
+            live.interaction(&child, &child, "act", &a).await?
+        };
         ensure!(
             v["dispatched"] == true && v["ok"] == true && v["post_state"] == "target_closed",
             "popup result {v}"

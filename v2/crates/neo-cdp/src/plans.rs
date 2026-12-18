@@ -132,6 +132,9 @@ impl Live {
                     }
                     "work_submit" => {
                         args["action"] = json!("submit");
+                        let _child = (p.session != root.session)
+                            .then(|| p.policy.arm(&p.session, &Value::Null))
+                            .transpose()?;
                         self.submit(db, &l, &p, &args, &stamp).await?
                     }
                     "extract" => {
@@ -163,6 +166,8 @@ impl Live {
                 anyhow::Ok(result)
             }
             .await;
+            // An unused exception expires with its step. Keep the plan armed.
+            root.policy.set_rule(&root.session, &Value::Null)?;
             match run {
                 Ok(v) => results.push(v),
                 Err(e) => {

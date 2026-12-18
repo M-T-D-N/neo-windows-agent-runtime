@@ -1,6 +1,6 @@
 # Neo Windows Agent Runtime (unofficial)
 
-**v2.1.3 is available for Windows x64.** [Download the v2 release](https://github.com/M-T-D-N/neo-windows-agent-runtime/releases/tag/v2.1.3) and follow the [v2 setup and build instructions](v2/README_V2.md). Use a fresh, dedicated data directory. The [host guide](v2/SKILL_V2.md) describes task IDs and cleanup. The v2 runtime connects directly to a signed browser and does not need the v1 server overlay. Guarded submissions now require server-side atomic idempotency and a matching page request key. Check the [site requirements](v2/README_V2.md) before upgrading.
+**v2.1.4 is available for Windows x64.** [Download the v2 release](https://github.com/M-T-D-N/neo-windows-agent-runtime/releases/tag/v2.1.4) and follow the [v2 setup and build instructions](v2/README_V2.md). Use a fresh, dedicated data directory. The [host guide](v2/SKILL_V2.md) describes task IDs and cleanup. The v2 runtime connects directly to a signed browser and does not need the v1 server overlay. Guarded submissions now require server-side atomic idempotency and a matching page request key. Check the [site requirements](v2/README_V2.md) before upgrading.
 
 ## Legacy v0.1.23
 

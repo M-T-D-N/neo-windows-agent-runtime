@@ -450,7 +450,7 @@ impl Live {
        let l=by_target.get(id.as_str());
        let owner=match l{Some(l) if l.task==task=>"mine",Some(_)=>"other_task",None=>"unmanaged"};
        if scope=="mine"&&owner!="mine"{return None}
-       let mut row=json!({"opener_id":p.opener_id,"session_state":format!("{:?}",p.state).to_ascii_lowercase(),"last_dialog":p.last_dialog,"target_id":id,"ownership":owner,"lease_id":l.filter(|v|v.task==task).map(|v|&v.id),"url":p.url,"label":null,"work_key":null});
+       let mut row=json!({"opener_id":p.opener_id,"session_state":format!("{:?}",p.state).to_ascii_lowercase(),"last_dialog":p.last_dialog,"dialog_pending":p.dialog_pending,"target_id":id,"ownership":owner,"lease_id":l.filter(|v|v.task==task).map(|v|&v.id),"url":p.url,"label":null,"work_key":null});
        if let Some(l)=l && owner=="mine"{
          row["label"]=json!(l.label);row["work_key"]=json!(l.work);row["tier"]=json!(l.tier);row["dirty"]=json!(l.dirty);
        }
@@ -547,6 +547,7 @@ impl Live {
             let initial = async {
                 let p = self.link.ready(&target).await?;
                 let _gate = p.gate.write().await;
+                let _arm = p.policy.arm(&p.session, &Value::Null)?;
                 let result = self
                     .navigate(db, &l, &p, &json!({"url":raw,"action":"goto"}))
                     .await?;
@@ -649,6 +650,7 @@ impl Live {
             if let Some(p) = crashed {
                 let _guard = p.gate.write().await;
                 let lease = self.owner(id, task)?;
+                let _arm = p.policy.arm(&p.session, a)?;
                 let after = self.link.reload_crashed(&p, dom).await?;
                 self.mark(db, &lease, &after.url, &lease.dirty).await?;
                 return Ok(json!({"navigated":true,"recovered":true,"final_url":after.url}));
@@ -658,6 +660,17 @@ impl Live {
         let _guard = p.gate.write().await;
         let l = self.owner(id, task)?;
         let page = self.link.ready(&l.target).await?;
+        // The target's writer gate owns the entire MCP interval, including
+        // plan assertions, focus preparation, dispatch, readback and cleanup.
+        // Passive observations must leave native dialogs alone.
+        ensure!(!page.dialog_pending, "DIALOG_PENDING");
+        let _arm = page.policy.arm(&page.session, &Value::Null)?;
+        {
+            let tree = self.link.tree.borrow();
+            let current = tree.get(&l.target).context("TARGET_CLOSED")?;
+            ensure!(current.session == page.session, "SESSION_DETACHED");
+            ensure!(!current.dialog_pending, "DIALOG_PENDING");
+        }
         match op {
             "tabs" | "cleanup" => {
                 let forced = op == "tabs" && a["force"] == true;

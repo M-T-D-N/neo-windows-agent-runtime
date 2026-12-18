@@ -1,4 +1,4 @@
-# Neo 2.1.3 host integration
+# Neo 2.1.4 host integration
 
 Use the matching template with absolute paths for <RUNTIME> and <DATA>. Verify host support before changing live configuration.
 
@@ -12,7 +12,7 @@ Use the matching template with absolute paths for <RUNTIME> and <DATA>. Verify h
 4. Select the submission flow in advance. Keep work_item submit and run_plan work_submit restricted to trusted atomic-v1 services with a matching idempotency key and receipt. For ordinary services without that contract (including Gmail), require explicit user authorization covering the account, targets, exact contents and sending scope. Verify the live draft, recipients, body and attachments first. Use exactly one act click or one supported act press (e.g. Control+Enter). Check the result against the UI and matching sent item. On any uncertainty preserve the draft and reconcile. Never automatically retry, switch methods after refusal or reuse a different key. See README_V2.md for limits.
 5. With aliases enabled, the host Stop hook can call workspace_cleanup(action=check, task_id=<session UUID>) or finish. Both close only clean ephemeral tabs for that task. Only dedicated shims default to their bound identity. Use inventory for observation. With core tools only, run neo-shim.exe --config "<DATA>/config.toml" --stop-hook --task-id "<CURRENT_TASK_UUID>". Check cleanupVerified and warnings. If the broker is absent the CLI hook reports BROKER_ABSENT and cleanupVerified=false without launching it. Check preserved for pending submissions. Reconcile their outcomes before closing those tabs. Never force-close unverified edits.
 
-## 2.1.3 tools
+## 2.1.4 tools
 
 Use `root_selector` in `snapshot` or `read` for a single subtree. For `select` supply an exact value or unique label. Use `back` and `forward` without `url`. A `capture` with `path` writes or replaces a PNG or PDF on disk. Confirm the destination and check the returned SHA-256.
 
@@ -28,7 +28,8 @@ Check the connected version and tool schema. For a requested manual window use `
 
 - Use browser_status for non-launching attachment. Reattach a detached tab independently. Reload a crashed tab only when safe. Confirmed external closure expires its lease while preserving submission barriers.
 - Check dispatched before interpreting post_state. Pre-dispatch refusal, irreversible dispatch and best-effort observation are distinct. Never replay a dispatched input after disappearance, navigation, failed readback or uncertain delivery.
-- Alerts are acknowledged. Confirm and prompt default to dismissal. Use accept_confirm_contains for a matching authorized confirm or mode=defer for manual input on act and navigate. Neither accepts beforeunload.
+- Only an active MCP action handles dialogs on its own session. Idle dialogs, including `beforeunload` from the tab close button, stay with the user. Pause writes until `dialog_pending` clears.
+- During MCP actions, alerts are acknowledged. Confirm and prompt default to dismissal. Use accept_confirm_contains for a matching authorized confirm or mode=defer for manual input on act and navigate. Neither accepts beforeunload.
 - The default and automatic cleanup dismiss beforeunload. Once saved or published content matches the latest edits, or the user explicitly discards them, close the owned tab yourself with `tabs(action="close", lease_id=…, force=true, dialog_policy={"mode":"accept_beforeunload"})`. Include the current conversation UUID on shared hosts. Verify closure. If leaving the page, apply the same policy to the single navigate or act call or corresponding run_plan step and verify the destination.
 - This one-shot session rule dismisses confirm and prompt. Keep policies off workspace_cleanup, work_item and work_submit. Preserve drafts and ask only if unverified edits could be lost.
 - Follow `opener_id` from an owned tab. Child pages inherit its task as clean ephemeral leases, including nested reports. Act only on `ownership=mine` with the returned `lease_id`. Missing or unmanaged openers confer no ownership. Login and consent remain separate decisions.

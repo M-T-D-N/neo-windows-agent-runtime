@@ -25,7 +25,12 @@ impl Live {
     }
     pub(crate) async fn denied(&self, p: &Page) -> Option<Value> {
         let now = self.link.tree.borrow().get(&p.id).cloned()?;
-        if now.dialog_pending && now.last_dialog["handled"] != "deferred" {
+        if now.dialog_pending
+            && !matches!(
+                now.last_dialog["handled"].as_str(),
+                Some("manual" | "deferred")
+            )
+        {
             let _ = self
                 .link
                 .wait(350, |t| {
@@ -222,13 +227,15 @@ impl Live {
         let hover = a["kind"] == "hover";
         // Address the selected renderer directly. While a minimized tab
         // composites a fresh OOPIF the main renderer can hit only its owner.
+        if hover {
+            p.policy.set_rule(sid, a)?;
+        }
         self.link
             .tracked(sid, method, moved, 4, hover.then(|| sent.clone()))
             .await?;
         if hover {
             return Ok(());
         }
-        let _arm = p.policy.arm(&p.session, a)?;
         let clicks = if a["kind"] == "dblclick" { 2 } else { 1 };
         for count in 1..=clicks {
             let check = self.js_in(p, ctx, "confirm", a).await?;
@@ -239,6 +246,8 @@ impl Live {
             );
             if count > 1 {
                 self.check_document(p)?;
+            } else {
+                p.policy.set_rule(sid, a)?;
             }
             self.link
                 .tracked(
@@ -271,6 +280,7 @@ impl Live {
                     args[k] = json!(0);
                 }
             }
+            p.policy.set_rule(&p.session, a)?;
             let result = self.js(p, "act", &args).await?;
             Self::available(&result)?;
             sent.sent();
@@ -292,18 +302,14 @@ impl Live {
                 ensure!(!norm(value).is_empty(), "INVALID_PARAMS");
             }
             let focus_only = matches!(kind, "press" | "type");
-            let _edit_arm = if focus_only {
-                None
-            } else {
-                Some(p.policy.arm(&p.session, a)?)
-            };
+            if !focus_only {
+                p.policy.set_rule(&p.session, a)?;
+            }
             let v = self.js(p, "act", a).await?;
-            let _input_arm = if focus_only {
-                Some(p.policy.arm(&p.session, a)?)
-            } else {
-                None
-            };
             Self::available(&v)?;
+            if focus_only {
+                p.policy.set_rule(&p.session, a)?;
+            }
             if v["filled"] == true || kind == "select" {
                 sent.sent();
                 if kind == "select" {

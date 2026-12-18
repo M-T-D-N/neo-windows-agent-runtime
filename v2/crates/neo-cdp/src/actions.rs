@@ -230,14 +230,13 @@ impl Live {
                 last = true;
             }
         }
-        let arm = p.policy.arm(&p.session, a)?;
+        p.policy.set_rule(&p.session, a)?;
         let result = self.link.send(&p.session, "Page.close", json!({})).await;
         let opted_in = a["dialog_policy"]["mode"] == "accept_beforeunload";
         let outcome = self
             .link
             .wait(1500, |m| close_outcome(m.get(&l.target), p, opted_in))
             .await;
-        drop(arm);
         // Recheck the final state at timeout. A failed dialog ACK alone proves
         // neither acceptance nor closure. Never close a lease on transport loss.
         let blocked = match outcome {
@@ -329,7 +328,7 @@ impl Live {
             )
             .await?;
         let p = &self.link.ready(&l.target).await?;
-        let _arm = p.policy.arm(&p.session, a)?;
+        p.policy.set_rule(&p.session, a)?;
         let reply = self.link.send(&p.session, op, params).await?;
         if reply.get("errorText").is_some() {
             let frame = self
@@ -514,6 +513,10 @@ impl Live {
         a: &Value,
     ) -> Result<Value> {
         let p = &self.frame(root, a).await?;
+        ensure!(!p.dialog_pending, "DIALOG_PENDING");
+        let _child = (p.session != root.session)
+            .then(|| p.policy.arm(&p.session, &Value::Null))
+            .transpose()?;
         match op {
             "work_item" => self.submit(db, l, p, a, &self.document(p).await?).await,
             "act" | "transfer" => {

@@ -307,7 +307,7 @@ impl Link {
                        "Browser.downloadWillBegin"=>state.send_modify(|t|downloads.begin(t,data)),
                        "Browser.downloadProgress"=>state.send_modify(|t|downloads.progress(t,data)),
                        "Page.javascriptDialogOpening"=>{
-                          let mut accept=Some(false);
+                          let mut accept=None;
                           state.send_modify(|t|if let Some(p)=t.values_mut().find(|v|v.session==sid){
                               accept=p.open_dialog(data);
                           });
