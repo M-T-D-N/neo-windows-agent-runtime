@@ -96,6 +96,62 @@ fn valid_url(raw: &str) -> Result<()> {
     );
     Ok(())
 }
+fn tab_label(a: &Value) -> Result<Option<String>> {
+    a.get("label")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| neo_store::valid_label(s))
+                .map(str::to_owned)
+                .context("INVALID_LABEL")
+        })
+        .transpose()
+}
+
+struct Claim<'a> {
+    target: &'a str,
+    tier: &'a str,
+    work: Option<String>,
+    label: Option<String>,
+}
+
+impl<'a> Claim<'a> {
+    fn parse(a: &'a Value) -> Result<Self> {
+        let target = req(a, "target_id")?;
+        ensure!(
+            !target.trim().is_empty()
+                && ["url", "lease_id", "force", "scope"]
+                    .iter()
+                    .all(|k| a.get(k).is_none()),
+            "INVALID_PARAMS"
+        );
+        let tier = match a.get("tier") {
+            None => "durable",
+            Some(v) => v.as_str().context("INVALID_PARAMS")?,
+        };
+        ensure!(matches!(tier, "durable" | "ephemeral"), "INVALID_PARAMS");
+        let work = a
+            .get("work_key")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| neo_store::valid_work(s))
+                    .map(str::to_owned)
+                    .context("INVALID_PARAMS")
+            })
+            .transpose()?;
+        Ok(Self {
+            target,
+            tier,
+            work,
+            label: tab_label(a)?,
+        })
+    }
+
+    fn response(l: &Lease, reused: bool) -> Value {
+        json!({"lease_id":l.id,"target_id":l.target,"browser_generation":l.generation,
+            "reused":reused,"tier":l.tier,"dirty":l.dirty,"url":l.url})
+    }
+}
+
 struct Live {
     downloads: std::path::PathBuf,
     link: Link,
@@ -418,6 +474,15 @@ impl Hub {
             let request = actions::Capture::prepare(a).await?;
             return self.live().await?.capture(a, request).await;
         }
+        if op == "tabs" && a["action"] == "claim" {
+            let request = Claim::parse(a)?;
+            self.try_attach_existing().await;
+            return self
+                .active()
+                .context("TARGET_NOT_FOUND")?
+                .claim(&db, task, request)
+                .await;
+        }
         let s = self.live().await?;
         if op == "extract_many" {
             return s.extract_many(a).await;
@@ -482,18 +547,120 @@ impl Live {
         self.link.ready(&id).await?;
         Ok(id)
     }
+    fn claim_page(&self, target: &str) -> Result<Page> {
+        self.link
+            .tree
+            .borrow()
+            .get(target)
+            .filter(|p| {
+                p.kind == "page"
+                    && !p.closing.load(std::sync::atomic::Ordering::SeqCst)
+                    && p.state != SessionState::Closing
+            })
+            .cloned()
+            .context("TARGET_NOT_FOUND")
+    }
+
+    async fn claim(&self, db: &Db, task: &str, request: Claim<'_>) -> Result<Value> {
+        let Claim {
+            target,
+            tier,
+            work,
+            label,
+        } = request;
+        self.sync_children(db).await?;
+        if work.is_some() {
+            self.reconcile(db).await?;
+        }
+        self.claim_page(target)?;
+        let page = self
+            .link
+            .ready(target)
+            .await
+            .map_err(|err| self.claim_page(target).err().unwrap_or(err))?;
+        let _gate = page.gate.write().await;
+        let _adopting = self.adopting.lock().await;
+        self.claim_page(target)?;
+        // Tree URLs are redacted. Even an internal page can look like about:blank.
+        let info = self
+            .link
+            .send("", "Target.getTargetInfo", json!({"targetId":target}))
+            .await
+            .map_err(|err| self.claim_page(target).err().unwrap_or(err))?;
+        let info = &info["targetInfo"];
+        ensure!(
+            info["targetId"] == target && info["type"] == "page",
+            "TARGET_NOT_FOUND"
+        );
+        let raw = info["url"].as_str().context("INVALID_URL")?;
+        valid_url(raw).context("INVALID_URL")?;
+
+        // A parent may have acquired a lease while this session was attaching.
+        self.sync_locked(db).await?;
+        let mut store = db.lock().await;
+        let p = self.claim_page(target)?;
+        ensure!(
+            p.session == page.session
+                && p.state == SessionState::Ready
+                && !*self.link.lost.borrow(),
+            "SESSION_DETACHED"
+        );
+        if let Some(l) = self
+            .leases
+            .borrow()
+            .values()
+            .find(|l| l.generation == self.g && l.target == target)
+        {
+            ensure!(
+                l.task == task && (work.is_none() || l.work == work),
+                "CONFLICT"
+            );
+            return Ok(Claim::response(l, true));
+        }
+        // Open reserves a target in SQLite before publishing it. Reject claims
+        // on that target or any descendant during its initial navigation.
+        if p.opener_id.is_some() {
+            let active = store.live_leases(self.g).await?;
+            let tree = self.link.tree.borrow();
+            let mut ancestor = p.opener_id.as_deref();
+            for _ in 0..=tree.len() {
+                let Some(id) = ancestor else { break };
+                ensure!(!active.iter().any(|l| l.target == id), "CONFLICT");
+                ancestor = tree.get(id).and_then(|p| p.opener_id.as_deref());
+            }
+            ensure!(ancestor.is_none(), "CONFLICT");
+        }
+        let l = Lease {
+            id: Uuid::new_v4().simple().to_string(),
+            task: task.to_owned(),
+            tier: tier.into(),
+            work,
+            label,
+            target: target.to_owned(),
+            generation: self.g,
+            url: clean(raw),
+            dirty: "clean".into(),
+            state: "active".into(),
+        };
+        self.claim_page(target)?;
+        store.insert_lease(&l).await?;
+        if let Err(e) = self.claim_page(target) {
+            store
+                .expire_missing(self.g, std::slice::from_ref(&l))
+                .await?;
+            return Err(e);
+        }
+        let response = Claim::response(&l, false);
+        self.leases.send_modify(|m| {
+            m.insert(l.id.clone(), l);
+        });
+        Ok(response)
+    }
+
     async fn open(&self, db: &Db, task: &str, a: &Value) -> Result<Value> {
         let raw = a["url"].as_str().unwrap_or("about:blank");
         valid_url(raw)?;
-        let label = a
-            .get("label")
-            .map(|v| {
-                v.as_str()
-                    .filter(|s| neo_store::valid_label(s))
-                    .map(str::to_owned)
-                    .context("INVALID_LABEL")
-            })
-            .transpose()?;
+        let label = tab_label(a)?;
         let work = a["work_key"].as_str().map(String::from);
         let tier = a["tier"].as_str().unwrap_or("ephemeral");
         ensure!(matches!(tier, "ephemeral" | "durable"), "INVALID_PARAMS");
@@ -519,6 +686,8 @@ impl Live {
             );
             return Ok(json!({"lease_id":l.id,"target_id":l.target,"reused":true}));
         }
+        // A newly discovered target must not be claimed before its reservation.
+        let reservation = self.adopting.lock().await;
         let target = self.create().await?;
         let id = Uuid::new_v4().simple().to_string();
         let l = Lease {
@@ -540,6 +709,7 @@ impl Live {
                 .await?;
             bail!("CONFLICT")
         }
+        drop(reservation);
         // Publish only after navigation succeeds. Concurrent callers cannot reuse
         // or edit a target while it is still eligible for rollback.
         let mut l = l;

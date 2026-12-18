@@ -1,4 +1,4 @@
-# Neo 2.1.4 host integration
+# Neo 2.1.5 host integration
 
 Use the matching template with absolute paths for <RUNTIME> and <DATA>. Verify host support before changing live configuration.
 
@@ -12,7 +12,9 @@ Use the matching template with absolute paths for <RUNTIME> and <DATA>. Verify h
 4. Select the submission flow in advance. Keep work_item submit and run_plan work_submit restricted to trusted atomic-v1 services with a matching idempotency key and receipt. For ordinary services without that contract (including Gmail), require explicit user authorization covering the account, targets, exact contents and sending scope. Verify the live draft, recipients, body and attachments first. Use exactly one act click or one supported act press (e.g. Control+Enter). Check the result against the UI and matching sent item. On any uncertainty preserve the draft and reconcile. Never automatically retry, switch methods after refusal or reuse a different key. See README_V2.md for limits.
 5. With aliases enabled, the host Stop hook can call workspace_cleanup(action=check, task_id=<session UUID>) or finish. Both close only clean ephemeral tabs for that task. Only dedicated shims default to their bound identity. Use inventory for observation. With core tools only, run neo-shim.exe --config "<DATA>/config.toml" --stop-hook --task-id "<CURRENT_TASK_UUID>". Check cleanupVerified and warnings. If the broker is absent the CLI hook reports BROKER_ABSENT and cleanupVerified=false without launching it. Check preserved for pending submissions. Reconcile their outcomes before closing those tabs. Never force-close unverified edits.
 
-## 2.1.4 tools
+## 2.1.5 tools
+
+When the user designates an `unmanaged` tab to continue after manual login or input, use `tabs(action="claim", target_id=…)` and include the current `task_id` on shared hosts. Use its `lease_id` for approved actions. Keep the same tab and SPA state without opening or reloading. The default `tier="durable"` protects it from `workspace_cleanup`. Never claim for observation alone. Claims exclude `other_task`, `chrome://` and `file://` tabs.
 
 Use `root_selector` in `snapshot` or `read` for a single subtree. For `select` supply an exact value or unique label. Use `back` and `forward` without `url`. A `capture` with `path` writes or replaces a PNG or PDF on disk. Confirm the destination and check the returned SHA-256.
 

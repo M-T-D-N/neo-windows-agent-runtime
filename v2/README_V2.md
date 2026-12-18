@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.4
+# Neo Windows Agent Runtime 2.1.5
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -24,7 +24,10 @@ Pass the actual non-nil UUID as `arguments.task_id`, including on `workspace_cle
 
 Use distinct JSON-RPC IDs and correlate replies by ID. Up to 32 calls can run concurrently after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
 
-## Working with 2.1.4
+## Working with 2.1.5
+
+- When the user asks you to continue in a tab after manual login or partial input, identify the exact `unmanaged` tab with `tabs(action="list")`. Call `tabs(action="claim", target_id=…)` with the current `task_id` on shared hosts. Use the returned `lease_id` for `act` or `run_plan`. Claiming preserves SPA state without creating, navigating, reloading or executing script in the tab.
+- Only HTTP, HTTPS and `about:blank` are eligible. Internal URLs such as `chrome://` and `file://` return `INVALID_URL`. An `other_task` tab or a conflicting `work_key` returns `CONFLICT`. Retrying as the owner returns the original lease and metadata with `reused=true`. The default `tier="durable"` survives `workspace_cleanup`. Use `ephemeral` only when automatic closure of a clean tab is authorized.
 
 - For `capture` use a local absolute `path` ending in `.png` for screenshots or `.pdf` for PDF. The existing directory must be free of reparse points. An existing regular file is replaced atomically. Verify `path`, `bytes` and `sha256`. File output must be smaller than 50,000,000 bytes. Inline output must be smaller than 2,800,000 bytes. Sensitive pages remain blocked.
 - Scope `read` and `snapshot` to one element with `root_selector`. Use `>>>` between shadow roots. The returned references work in `act`. Each scope has a separate diff baseline. Use `navigate` with `back` or `forward` without a URL. Check `final_url` and page state after navigation. For `select` pass an enabled option's value or unique trimmed label. Values take priority.

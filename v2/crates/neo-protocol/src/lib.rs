@@ -194,7 +194,7 @@ pub fn catalog() -> Vec<Value> {
         (
             "tabs",
             false,
-            json!({"dialog_policy":leave,"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close"]},"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":{"type":"string","maxLength":180},"url":t,"lease_id":t}),
+            json!({"dialog_policy":leave,"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close","claim"]},"target_id":t,"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":{"type":"string","maxLength":180},"url":t,"lease_id":t}),
             vec!["action"],
         ),
         (
@@ -292,7 +292,7 @@ mod tests {
         ] {
             assert!(!allows_dialog_policy(op, &a));
         }
-        for action in ["open", "list"] {
+        for action in ["open", "list", "claim"] {
             assert!(!allows_dialog_policy(
                 "tabs",
                 &json!({"action":action,"dialog_policy":a["dialog_policy"]})
@@ -311,6 +311,12 @@ mod tests {
         }
         assert!(!readonly(
             &json!({"method":"tools/call","params":{"name":"tabs","arguments":a}})
+        ));
+    }
+    #[test]
+    fn claim_is_a_write() {
+        assert!(!readonly(
+            &json!({"method":"tools/call","params":{"name":"tabs","arguments":{"action":"claim","target_id":"target"}}})
         ));
     }
     #[test]

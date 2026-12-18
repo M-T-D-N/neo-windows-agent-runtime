@@ -75,15 +75,19 @@ impl Store {
             "invalid lease"
         );
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(w) = &l.work {
-            let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM leases WHERE state='active' AND work_key=?)",
-            )
-            .bind(w)
-            .fetch_one(&mut *tx)
-            .await?;
-            ensure!(!taken, "work lease already active");
-        }
+        // BEGIN IMMEDIATE keeps this conflict check and the insert indivisible.
+        // The safety trigger otherwise reports all violations as "unsafe lease".
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM leases WHERE lease_id=? OR (state='active' AND
+             (work_key=? OR (target_id=? AND browser_generation=?))))",
+        )
+        .bind(&l.id)
+        .bind(&l.work)
+        .bind(&l.target)
+        .bind(l.generation)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(!taken, "CONFLICT");
         sqlx::query("INSERT INTO leases(lease_id,task_id,tier,work_key,target_id,browser_generation,last_safe_url,dirty_state,state,created_at_ms,updated_at_ms,label) VALUES(?,?,?,?,?,?,?,?, 'active',?9,?9,?10)")
     .bind(&l.id).bind(&l.task).bind(&l.tier).bind(&l.work).bind(&l.target).bind(l.generation).bind(&l.url).bind(&l.dirty).bind(now()).bind(&l.label).execute(&mut *tx).await?;
         tx.commit().await?;

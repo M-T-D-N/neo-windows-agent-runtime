@@ -40,6 +40,10 @@ impl Live {
             return Ok(());
         }
         let _adopting = self.adopting.lock().await;
+        self.sync_locked(db).await
+    }
+
+    pub(super) async fn sync_locked(&self, db: &Db) -> Result<()> {
         if !self.needs_sync() {
             return Ok(());
         }

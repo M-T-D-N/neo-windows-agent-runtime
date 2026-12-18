@@ -58,7 +58,7 @@ fn hash(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
 }
-fn valid_work(s: &str) -> bool {
+pub fn valid_work(s: &str) -> bool {
     !s.trim().is_empty() && s.chars().count() <= 180 && !s.chars().any(char::is_control)
 }
 fn valid_id(s: &str) -> bool {
