@@ -1,4 +1,4 @@
-# Neo 2.1.6 host integration
+# Neo 2.1.7 host integration
 
 For BROKER_VERSION_MISMATCH compare the broker and shim versions, protocol, shared-host support and PIDs. Stop new actions and reconcile pending results before reconnecting to a matching pair. Keep startup_timeout_sec = 60. Never edit deployed skills. Publish the workspace SKILL.md to both hosts only through cutover.ps1 as described in README_V2.md.
 
@@ -14,7 +14,7 @@ Use the matching template with absolute paths for <RUNTIME> and <DATA>. Verify h
 4. Select the submission flow in advance. Keep work_item submit and run_plan work_submit restricted to trusted atomic-v1 services with a matching idempotency key and receipt. For ordinary services without that contract (including Gmail), require explicit user authorization covering the account, targets, exact contents and sending scope. Verify the live draft, recipients, body and attachments first. Use exactly one act click or one supported act press (e.g. Control+Enter). Check the result against the UI and matching sent item. On any uncertainty preserve the draft and reconcile. Never automatically retry, switch methods after refusal or reuse a different key. See README_V2.md for limits.
 5. With aliases enabled, the host Stop hook can call workspace_cleanup(action=check, task_id=<session UUID>) or finish. Both close only clean ephemeral tabs for that task. Only dedicated shims default to their bound identity. Use inventory for observation. With core tools only, run neo-shim.exe --config "<DATA>/config.toml" --stop-hook --task-id "<CURRENT_TASK_UUID>". Check cleanupVerified and warnings. If the broker is absent the CLI hook reports BROKER_ABSENT and cleanupVerified=false without launching it. Check preserved for pending submissions. Reconcile their outcomes before closing those tabs. Never force-close unverified edits.
 
-## 2.1.6 tools
+## 2.1.7 tools
 
 Claimed tabs start with `dirty="unknown"` even when ephemeral. Cleanup preserves them. To return control without closing the tab, call `tabs(action="release", lease_id=…)` and verify that it becomes unmanaged. Reconcile pending submissions first. A later claim issues a new lease.
 

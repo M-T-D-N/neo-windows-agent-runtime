@@ -1,4 +1,4 @@
-"""2.1.6 acceptance with local, disposable UI, state and pipe names."""
+"""2.1.7 acceptance with local, disposable UI, state and pipe names."""
 
 import ctypes as ct
 import json
@@ -232,7 +232,7 @@ def mismatch():
         v212.rejected(result, -32010, "BROKER_VERSION_MISMATCH")
         data = result["error"]["data"]
         assert (data["broker_pid"], data["shim_pid"]) == (peer.pid, proc.pid)
-        assert data["broker_version"] == "2.0.0" and data["shim_version"] == "2.1.6"
+        assert data["broker_version"] == "2.0.0" and data["shim_version"] == "2.1.7"
         assert (
             data["shared_host_requested"] == shared and not data["shared_host_accepted"]
         )
@@ -352,7 +352,7 @@ def diagnostics(c):
         for record in raw.splitlines():
             ts, level, event, version, pid, elapsed = record.split()
             assert ts.isdigit() and elapsed.isdigit() and int(pid) == b.broker.pid
-            assert (level, event, version) == (b"ERROR", b"RequestFailed", b"2.1.6")
+            assert (level, event, version) == (b"ERROR", b"RequestFailed", b"2.1.7")
     b.stage("G7_log", rotations=i + 1, bytes=[len(raw), len(data)], canary_hits=0)
 
 

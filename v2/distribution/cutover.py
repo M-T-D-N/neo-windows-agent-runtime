@@ -102,7 +102,7 @@ def command(raw, old, codex):
         )
         check(len(headers) == 1, "TOML_SECTION")
         offset = headers[0].end()
-        part = re.split(r"(?m)^[ \t]*\[", text[offset:], 1)[0]
+        part = re.split(r"(?m)^[ \t]*\[", text[offset:], maxsplit=1)[0]
         hits = list(
             re.finditer(
                 r"""(?m)^[ \t]*command[ \t]*=[ \t]*('.*?'|"(?:[^"\\]|\\.)*")[ \t]*(?:#.*)?\r?$""",

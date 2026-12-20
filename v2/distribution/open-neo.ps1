@@ -145,6 +145,7 @@ public static class NeoWindow {
     $start.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)
     $start.Arguments = @(
         ('"--user-data-dir=' + $profile + '"')
+        '--disable-browseros-server'
         '--remote-debugging-port=0'
         '--disable-background-timer-throttling'
         '--disable-renderer-backgrounding'

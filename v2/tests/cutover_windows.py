@@ -21,10 +21,10 @@ if not __debug__:
 neo, folder, root = [Path(a).resolve() for a in sys.argv[1:]]
 assert root.parent == Path(os.environ["CARGO_TARGET_DIR"]).resolve().parent
 root.mkdir()
-new = root / "agent/2.1.6"
-old = root / "agent/2.1.5"
+new = root / "agent/2.1.7"
+old = root / "agent/2.1.6"
 old.mkdir(parents=True)
-with zipfile.ZipFile(folder / "neo-windows-agent-runtime-2.1.6.zip") as z:
+with zipfile.ZipFile(folder / "neo-windows-agent-runtime-2.1.7.zip") as z:
     z.extractall(new)
 broker = new / "neo-broker.exe"
 # Simulate the previous installation using a second copy of the test binary.
@@ -111,6 +111,30 @@ for p in [toml, mcp]:
     expected[p] = original[p].replace(old_cmd.encode(), new_cmd.encode())
 expected[skill] = expected[agents] = original[source]
 
+# The production helper uses isolated Python. Exercise the same TOML splice
+# with deprecations promoted to errors even when the host filters stderr.
+sp.run(
+    [
+        sys.executable,
+        "-I",
+        "-B",
+        "-W",
+        "error::DeprecationWarning",
+        "-c",
+        (
+            "import runpy,sys;from pathlib import Path;"
+            "command=runpy.run_path(sys.argv[1])['command'];"
+            "command(Path(sys.argv[2]).read_bytes(),Path(sys.argv[3]),True)"
+        ),
+        new / "cutover.py",
+        toml,
+        old,
+    ],
+    check=True,
+    timeout=10,
+    **flags,
+)
+
 
 def identity(pid):
     return psutil.Process(pid).as_dict(
@@ -136,6 +160,7 @@ def probe():
 
 def invoke(error=None):
     p = sp.run(cmd, check=False, timeout=135, capture_output=True, **flags)
+    assert b"DeprecationWarning" not in p.stderr + p.stdout
     if error:
         assert p.returncode and error in p.stderr, p.stderr
         assert all(f.read_bytes() == v for f, v in original.items())
@@ -235,6 +260,8 @@ try:
         json.dumps(
             {
                 "version": version,
+                "python": sys.version.split()[0],
+                "deprecation_warnings": 0,
                 "caller_session": session(os.getpid()),
                 "cold": cold,
                 "warm": warm,

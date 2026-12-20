@@ -185,25 +185,25 @@ impl Launch {
             !self.root.join("DevToolsActivePort").exists(),
             "STALE_ENDPOINT"
         );
+        Ok(self.command()?.spawn()?)
+    }
+    fn command(&self) -> Result<Command> {
         let mut browser = Command::new(&self.exe);
-        // BrowserClaw reconciles host skills outside --user-data-dir.
-        // A disposable browser must never manage the real user's integrations.
         if self.disposable {
             let home = self.root.join("fixture-home");
             fs::create_dir_all(&home)?;
             let home = home.display().to_string();
             let home = home.trim_start_matches(r"\\?\");
-            browser
-                .arg("--disable-browseros-server")
-                .env("USERPROFILE", home)
-                .env("HOME", home);
+            browser.env("USERPROFILE", home).env("HOME", home);
         }
-        let child = browser
+        browser
             .arg(format!(
                 "--user-data-dir={}",
                 self.root.display().to_string().trim_start_matches(r"\\?\")
             ))
             .args([
+                // BrowserClaw reconciles host skills outside --user-data-dir.
+                "--disable-browseros-server",
                 "--remote-debugging-port=0",
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",
@@ -219,9 +219,8 @@ impl Launch {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn()?;
-        Ok(child)
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        Ok(browser)
     }
     pub fn identify(&self) -> Result<Identity> {
         // Chrome creates the port file before finishing the exclusive write.
@@ -508,6 +507,44 @@ impl Launch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_launchers_disable_browserclaw() -> Result<()> {
+        let flag = "--disable-browseros-server";
+        let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for disposable in [false, true] {
+            let cmd = Launch {
+                exe: "chrome.exe".into(),
+                root: dir.clone(),
+                pin: None,
+                disposable,
+            }
+            .command()?;
+            assert_eq!(cmd.get_args().filter(|arg| *arg == flag).count(), 1);
+            for name in ["HOME", "USERPROFILE"] {
+                assert_eq!(
+                    cmd.get_envs().any(|(k, v)| k == name && v.is_some()),
+                    disposable
+                );
+            }
+        }
+        fs::remove_dir(dir.join("fixture-home"))?;
+        fs::remove_dir(dir)?;
+        let launcher = include_str!("../../../distribution/open-neo.ps1");
+        let (_, args) = launcher
+            .split_once("$start.Arguments = @(")
+            .context("launcher arguments")?;
+        let (args, _) = args
+            .split_once(") -join")
+            .context("launcher arguments end")?;
+        assert_eq!(
+            args.lines()
+                .filter(|l| l.trim() == "'--disable-browseros-server'")
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
     #[test]
     fn unsigned_image_rejected() -> Result<()> {
         let exe = env::current_exe()?;

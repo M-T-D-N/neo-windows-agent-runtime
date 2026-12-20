@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.6
+# Neo Windows Agent Runtime 2.1.7
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -16,7 +16,7 @@ The installer writes one UTF-8 config.toml in the data directory. No host settin
 
 Use --config with an absolute file path or set NEO_CONFIG. An explicit file takes precedence. Mixing a file with per-field command-line overrides is rejected. A config file selects profile and state independently of inherited environment defaults. Keep it private to your Windows account. Keep compatibility aliases enabled when using workspace_cleanup for AGY task binding or Codex Stop hooks. The check and finish actions clean up eligible tabs without launching a browser. A standalone hook cannot verify cleanup without a broker. Inspect its warning and the preserved list for unfinished submissions. For inspection alone use inventory. See SKILL_V2.md for host templates.
 
-Test-pipe and smoke launches isolate the home directory and disable the bundled BrowserOS server to prevent reconciliation of user skills outside the temporary profile. Normal profile launches keep their existing behavior.
+Both the broker and open-neo.ps1 start Chrome with --disable-browseros-server to prevent BrowserClaw from rewriting host integrations and skills. Only test-pipe and smoke launches redirect HOME and USERPROFILE. Restoring an existing window keeps its original process and launch flags. The new flag takes effect on a fresh browser start.
 
 ## Coordinated upgrade
 
@@ -38,7 +38,7 @@ Pass the actual non-nil UUID as `arguments.task_id`, including on `workspace_cle
 
 Use distinct JSON-RPC IDs and correlate replies by ID. Dedicated sessions support 32 concurrent calls after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
 
-## Working with 2.1.6
+## Working with 2.1.7
 
 Claimed tabs start with `dirty="unknown"` even when ephemeral. Cleanup preserves them. To return control without closing the tab, call `tabs(action="release", lease_id=…)` and verify that it becomes unmanaged. Reconcile pending submissions first. A later claim issues a new lease.
 
