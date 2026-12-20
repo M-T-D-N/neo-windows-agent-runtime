@@ -15,6 +15,8 @@ files = [
     "install.ps1",
     "open-neo.ps1",
     "switch-browser.ps1",
+    "cutover.ps1",
+    "cutover.py",
     "codex.toml.template",
     "agy-mcp.json.template",
 ]

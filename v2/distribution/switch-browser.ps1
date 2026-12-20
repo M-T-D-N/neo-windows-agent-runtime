@@ -135,6 +135,7 @@ try {
     [IO.File]::Replace($tmp,$cfg,"$cfg.previous-$id",$false)
     $ownTemp = $false
     Write-Output "$result pointer updated for next broker start"
+    Write-Verbose 'For a coordinated upgrade run cutover.ps1 with this config and the approved agent paths. Existing browser sessions are retained.'
 } finally {
     try {
         if ($ownTemp -and [IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }

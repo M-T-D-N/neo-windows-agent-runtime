@@ -24,6 +24,19 @@ async a=>{
    return /[?&#;@]/.test(text)?redact(text):text;
  }
  if(a.op==='extract'){
+   if(a.require_nonempty===true && !all(document,a.selector).length){
+     const found=await new Promise((resolve,reject)=>{
+       let timer;
+       const observer=new MutationObserver(()=>{
+         try{if(all(document,a.selector).length)finish(true)}
+         catch(e){observer.disconnect();clearTimeout(timer);reject(e)}
+       });
+       const finish=ok=>{observer.disconnect();clearTimeout(timer);resolve(ok)};
+       observer.observe(document,{subtree:true,childList:true,attributes:true});
+       timer=setTimeout(()=>finish(false),a.timeout_ms);
+     });
+     if(!found)return {empty_timeout:true};
+   }
    const entries=Object.entries(a.fields);
    const checkSecret=Boolean(document.querySelector(secret))||a.selector.includes('>>>')||entries.some(([,path])=>path.includes('>>>'));
    const rows=[];

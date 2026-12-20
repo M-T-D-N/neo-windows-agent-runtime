@@ -30,6 +30,7 @@ pub struct Launch {
     pub exe: PathBuf,
     pub root: PathBuf,
     pin: Option<String>,
+    disposable: bool,
 }
 #[derive(PartialEq, Clone)]
 pub struct Identity {
@@ -112,6 +113,7 @@ impl Launch {
                 s.profile_dir.clone(),
                 s.browser_exe.clone(),
                 s.browser_sha256.clone(),
+                neo_protocol::local::Config::parse()?.test_pipe(),
             )
             .map(Some);
         }
@@ -137,9 +139,20 @@ impl Launch {
                 "INVALID_PIN"
             );
         }
-        Self::dedicated(profile, exe, pin).map(Some)
+        Self::dedicated(
+            profile,
+            exe,
+            pin,
+            neo_protocol::local::Config::parse()?.test_pipe(),
+        )
+        .map(Some)
     }
-    pub(super) fn dedicated(profile: PathBuf, exe: PathBuf, pin: Option<String>) -> Result<Self> {
+    pub(super) fn dedicated(
+        profile: PathBuf,
+        exe: PathBuf,
+        pin: Option<String>,
+        disposable: bool,
+    ) -> Result<Self> {
         let exe = exe.canonicalize()?;
         verified(&exe, pin.as_deref())?;
         ensure!(
@@ -156,7 +169,12 @@ impl Launch {
             fs::read_to_string(&marker)? == own_sid()?,
             "DEDICATED_PROFILE_REQUIRED"
         );
-        Ok(Self { exe, root, pin })
+        Ok(Self {
+            exe,
+            root,
+            pin,
+            disposable,
+        })
     }
     pub fn spawn(&self) -> Result<u32> {
         Ok(self.launch_child()?.id())
@@ -167,7 +185,20 @@ impl Launch {
             !self.root.join("DevToolsActivePort").exists(),
             "STALE_ENDPOINT"
         );
-        let child = Command::new(&self.exe)
+        let mut browser = Command::new(&self.exe);
+        // BrowserClaw reconciles host skills outside --user-data-dir.
+        // A disposable browser must never manage the real user's integrations.
+        if self.disposable {
+            let home = self.root.join("fixture-home");
+            fs::create_dir_all(&home)?;
+            let home = home.display().to_string();
+            let home = home.trim_start_matches(r"\\?\");
+            browser
+                .arg("--disable-browseros-server")
+                .env("USERPROFILE", home)
+                .env("HOME", home);
+        }
+        let child = browser
             .arg(format!(
                 "--user-data-dir={}",
                 self.root.display().to_string().trim_start_matches(r"\\?\")
@@ -193,7 +224,15 @@ impl Launch {
         Ok(child)
     }
     pub fn identify(&self) -> Result<Identity> {
-        let txt = fs::read_to_string(self.root.join("DevToolsActivePort"))?;
+        // Chrome creates the port file before finishing the exclusive write.
+        // A sharing violation is a publication race, never proof of a stale PID.
+        let txt = fs::read_to_string(self.root.join("DevToolsActivePort")).map_err(|e| {
+            if e.raw_os_error() == Some(32) {
+                anyhow::anyhow!("ENDPOINT_PUBLISHING")
+            } else {
+                e.into()
+            }
+        })?;
         let mut lines = txt.lines();
         let port = lines
             .next()

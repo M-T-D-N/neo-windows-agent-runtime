@@ -194,7 +194,7 @@ pub fn catalog() -> Vec<Value> {
         (
             "tabs",
             false,
-            json!({"dialog_policy":leave,"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close","claim"]},"target_id":t,"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":{"type":"string","maxLength":180},"url":t,"lease_id":t}),
+            json!({"dialog_policy":leave,"force":{"type":"boolean"},"scope":{"enum":["mine","all"]},"action":{"enum":["list","open","close","claim","release","skip_saved_draft"]},"dialog_id":t,"saved_draft_verified":{"type":"boolean","description":"Only for skip_saved_draft after independently verifying that the server draft is preserved. Supply the exact dialog_id, editor url and owned lease_id."},"target_id":t,"tier":{"enum":["ephemeral","durable"]},"work_key":t,"label":{"type":"string","maxLength":180},"url":t,"lease_id":t}),
             vec!["action"],
         ),
         (
@@ -206,7 +206,7 @@ pub fn catalog() -> Vec<Value> {
         (
             "extract_many",
             true,
-            json!({"targets":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"lease_id":t,"target_id":t,"frame_path":path}}},"lease_id":t,"target_id":t,"timeout_ms":{"type":"integer","minimum":1,"maximum":60000,"default":15000},"match":{"enum":["one","first","all"],"default":"one"},"row_selector":t,"selector":t,"fields":{"type":"object","additionalProperties":t},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576},"dedupe_by":t,"contains":t,"frame_path":path,"leases":{"type":"array","items":t,"minItems":1,"maxItems":8,"uniqueItems":true},"selectors":{"type":"array","items":t}}),
+            json!({"require_nonempty":{"type":"boolean"},"targets":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"lease_id":t,"target_id":t,"frame_path":path}}},"lease_id":t,"target_id":t,"timeout_ms":{"type":"integer","minimum":1,"maximum":60000,"default":15000},"match":{"enum":["one","first","all"],"default":"one"},"row_selector":t,"selector":t,"fields":{"type":"object","additionalProperties":t},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576},"dedupe_by":t,"contains":t,"frame_path":path,"leases":{"type":"array","items":t,"minItems":1,"maxItems":8,"uniqueItems":true},"selectors":{"type":"array","items":t}}),
             vec![],
         ),
         (
@@ -292,7 +292,7 @@ mod tests {
         ] {
             assert!(!allows_dialog_policy(op, &a));
         }
-        for action in ["open", "list", "claim"] {
+        for action in ["open", "list", "claim", "release"] {
             assert!(!allows_dialog_policy(
                 "tabs",
                 &json!({"action":action,"dialog_policy":a["dialog_policy"]})

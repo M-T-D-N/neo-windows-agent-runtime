@@ -149,7 +149,8 @@ impl Live {
         ensure!((1..=60000).contains(&timeout), "INVALID_TIMEOUT");
         let mode = a["match"].as_str().unwrap_or("one");
         ensure!(matches!(mode, "one" | "first" | "all"), "INVALID_PARAMS");
-        let v=tokio::time::timeout(Duration::from_millis(timeout), self.query(p,&json!({"op":"extract","selector":selector,"fields":fields,"contains":a["contains"].as_str().or_else(||a["query"].as_str()),"limit":budget(a)?,"match":mode}),timeout.div_ceil(1000))).await.context("EXTRACT_TIMEOUT")??;
+        let v=tokio::time::timeout(Duration::from_millis(timeout), self.query(p,&json!({"op":"extract","require_nonempty":a["require_nonempty"],"timeout_ms":timeout,"selector":selector,"fields":fields,"contains":a["contains"].as_str().or_else(||a["query"].as_str()),"limit":budget(a)?,"match":mode}),timeout.div_ceil(1000))).await.context("EXTRACT_TIMEOUT")??;
+        ensure!(v["empty_timeout"] != true, "EXTRACT_TIMEOUT");
         ensure!(v["ambiguous"] != true, "MULTIPLE_MATCHES");
         match v {
             Value::String(body) => Ok(body),

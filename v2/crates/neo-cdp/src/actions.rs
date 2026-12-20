@@ -97,13 +97,8 @@ fn upload_files(paths: Vec<Value>) -> Result<(Vec<String>, Value)> {
     }
     Ok((files, Value::Array(expected)))
 }
-fn finish_capture(
-    result: Result<Value>,
-    clear: Result<Value>,
-    stop: Result<Value>,
-) -> Result<Value> {
+fn finish_capture(result: Result<Value>, stop: Result<Value>) -> Result<Value> {
     let value = result?;
-    clear.context("VIEWPORT_RESET_FAILED")?;
     stop.context("SCREENCAST_STOP_FAILED")?;
     Ok(value)
 }
@@ -123,6 +118,25 @@ fn norm(s: &str) -> String {
     s.replace('\u{a0}', " ")
         .replace('\u{200b}', "")
         .replace("\r\n", "\n")
+}
+impl Link {
+    pub(super) async fn capture_frame(&self, sid: &str, start: Result<Value>) -> Result<Value> {
+        // The compositor reports device pixels, even when a second DevTools
+        // client emulates a different device scale. Normalize the clip without
+        // setting or clearing another session's metrics.
+        let result = async {
+            start?;
+            let metrics = self.send(sid,"Page.getLayoutMetrics",json!({})).await.context("LAYOUT_FAILED")?;
+            let viewport=&metrics["cssVisualViewport"];
+            let width=viewport["clientWidth"].as_f64().context("LAYOUT_FAILED")?;
+            let device=metrics["visualViewport"]["clientWidth"].as_f64().context("LAYOUT_FAILED")?;
+            ensure!(width>0. && device>0., "LAYOUT_FAILED");
+            let clip=json!({"x":viewport["pageX"],"y":viewport["pageY"],"width":width,"height":viewport["clientHeight"],"scale":width/device});
+            self.timed(sid,"Page.captureScreenshot",json!({"clip":clip,"captureBeyondViewport":false}),20).await.context("SCREENSHOT_FAILED")
+        }.await;
+        let stop = self.send(sid, "Page.stopScreencast", json!({})).await;
+        finish_capture(result, stop)
+    }
 }
 impl Live {
     async fn eval(&self, p: &Page, expression: String) -> Result<Value> {
@@ -570,31 +584,32 @@ impl Live {
         ensure!(checked.len() as u64 == total + 1, "UNCHECKED_FRAME");
         Ok(checked)
     }
-    pub(super) async fn capture_frame(&self, p: &Page, start: Result<Value>) -> Result<Value> {
-        // Both setting and clearing metrics may wait for a compositor
-        // acknowledgement. Always unwind both overrides, even on timeout.
-        let result = async {
-            start?;
-            let metrics = self.link.send(&p.session, "Page.getLayoutMetrics", json!({})).await.context("LAYOUT_FAILED")?;
-            let v = &metrics["cssLayoutViewport"];
-            let args=json!({"width":v["clientWidth"],"height":v["clientHeight"],"deviceScaleFactor":1,"mobile":false});
-            self.link.timed(&p.session, "Emulation.setDeviceMetricsOverride", args, 12).await.context("VIEWPORT_FAILED")?;
-            self.link.timed(&p.session, "Page.captureScreenshot", json!({}), 20).await.context("SCREENSHOT_FAILED")
-        }.await;
-        let clear = self
-            .link
-            .timed(
-                &p.session,
-                "Emulation.clearDeviceMetricsOverride",
-                json!({}),
-                12,
-            )
-            .await;
-        let stop = self
-            .link
-            .send(&p.session, "Page.stopScreencast", json!({}))
-            .await;
-        finish_capture(result, clear, stop)
+    async fn image_bytes(socket: &Link, sid: &str, op: &str, disk: bool) -> Result<Vec<u8>> {
+        // A window created minimized can lack a compositor frame entirely.
+        // Request frames on this CDP session only. No frame is stored or acked.
+        let bytes = if op == "Page.captureScreenshot" {
+            // Keep the minimized compositor producing frames without continuously
+            // encoding high-DPI previews during a single still capture.
+            let start=socket.send(sid,"Page.startScreencast",
+                json!({"format":"jpeg","quality":1,"maxWidth":64,"maxHeight":64,"everyNthFrame":60})).await;
+            let v = socket.capture_frame(sid, start).await?;
+
+            tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let data = req(&v, "data")?;
+                let padding = data
+                    .as_bytes()
+                    .iter()
+                    .rev()
+                    .take_while(|v| **v == b'=')
+                    .count();
+                capture::check_size((data.len() / 4 * 3).saturating_sub(padding), disk)?;
+                Ok(STANDARD.decode(data)?)
+            })
+            .await??
+        } else {
+            socket.pdf_stream(sid, disk).await?
+        };
+        Ok(bytes)
     }
     pub(super) async fn capture(&self, a: &Value, request: Capture) -> Result<Value> {
         let Capture { op, dest } = request;
@@ -611,36 +626,31 @@ impl Live {
         let _guard = page.gate.write().await;
         let p = &self.link.ready(&target).await?;
         let before = self.safe_frames(p).await?;
-        // A window created minimized can lack a compositor frame entirely.
-        // Request frames on this CDP session only. No frame is stored or acked.
-        let v = if op == "Page.captureScreenshot" {
-            let start = self
-                .link
-                .send(
-                    &p.session,
-                    "Page.startScreencast",
-                    json!({"format":"png","maxWidth":64,"maxHeight":64}),
-                )
-                .await;
-            self.capture_frame(p, start).await?
-        } else {
-            self.link.timed(&p.session, op, json!({}), 20).await?
-        };
+        let socket = self.capture_socket().await?;
+        let attached = socket
+            .send(
+                "",
+                "Target.attachToTarget",
+                json!({"targetId":p.id,"flatten":true}),
+            )
+            .await?;
+        let sid = req(&attached, "sessionId")?;
+        let bytes = Self::image_bytes(&socket, sid, op, dest.is_some()).await;
+        let detached = socket
+            .send("", "Target.detachFromTarget", json!({"sessionId":sid}))
+            .await;
+        let bytes = bytes?;
+        detached?;
         ensure!(before == self.safe_frames(p).await?, "FRAME_CHANGED");
-        let data = req(&v, "data")?;
+        capture::check_size(bytes.len(), dest.is_some())?;
         if let Some(dest) = dest {
-            let data = data.to_owned();
             let format = req(a, "format")?.to_owned();
-            let saved =
-                tokio::task::spawn_blocking(move || dest.save(&format, STANDARD.decode(data)?))
-                    .await??;
+            let saved = tokio::task::spawn_blocking(move || dest.save(&format, bytes)).await??;
             return Ok(wrap(p, saved));
         }
-        let bytes = STANDARD.decode(data)?;
-        capture::check_size(bytes.len(), false)?;
         Ok(wrap(
             p,
-            json!({"format":a["format"],"bytes":bytes.len(),"data":data}),
+            json!({"format":a["format"],"bytes":bytes.len(),"data":STANDARD.encode(bytes)}),
         ))
     }
     pub(super) fn available(v: &Value) -> Result<()> {
@@ -1131,35 +1141,31 @@ mod unwind_tests {
     }
     #[test]
     fn capture_unwind_priority() {
-        assert_eq!(
-            finish_capture(
+        for (result, stop, expected) in [
+            (
                 error("SCREENSHOT_FAILED"),
+                error("SESSION_DETACHED"),
+                "SCREENSHOT_FAILED",
+            ),
+            (
+                error("LAYOUT_FAILED"),
                 error("TARGET_CLOSED"),
-                error("SESSION_DETACHED")
-            )
-            .err()
-            .map(|e| e.to_string())
-            .as_deref(),
-            Some("SCREENSHOT_FAILED")
-        );
-        assert_eq!(
-            finish_capture(
+                "LAYOUT_FAILED",
+            ),
+            (
                 Ok(json!(1)),
                 error("TARGET_CLOSED"),
-                error("SESSION_DETACHED")
-            )
-            .err()
-            .map(|e| e.to_string())
-            .as_deref(),
-            Some("VIEWPORT_RESET_FAILED")
-        );
-        assert_eq!(
-            finish_capture(Ok(json!(1)), Ok(Value::Null), error("TARGET_CLOSED"))
-                .err()
-                .map(|e| e.to_string())
-                .as_deref(),
-            Some("SCREENCAST_STOP_FAILED")
-        );
+                "SCREENCAST_STOP_FAILED",
+            ),
+        ] {
+            assert_eq!(
+                finish_capture(result, stop)
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some(expected)
+            );
+        }
     }
     #[test]
     fn upload_unwind_priority() -> Result<()> {

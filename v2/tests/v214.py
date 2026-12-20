@@ -13,7 +13,7 @@ def page(path):
         <button id=focus onfocus="out.value=String(confirm('Save focus'))"
         onkeydown="if(event.key==='Enter')out.value+=','+confirm('Save key')">focus</button>
         <button id=ask onclick="out.value=String(confirm('Save now'))">ask</button>
-        <button id=noop>noop</button>
+        <button id=noop onclick="i.value=String(Number(i.value)+1)">noop</button>
         <input type=file id=file onchange="out.value=String(confirm('Save file'))">"""
     return v213.page(path)
 
@@ -23,6 +23,9 @@ def current(c, target):
 
 
 def reject_pending(c, tab):
+    v213.failed(c.raw("tabs", action="skip_saved_draft", lease_id=tab["lease_id"],
+                      dialog_id="unrecognized",url=b.site+"/manage/newpost/",
+                      saved_draft_verified=True),"DIALOG_MISMATCH")
     for name, args in [
         ("act", {"kind": "fill", "ref": "#i", "value": "unexpected"}),
         ("navigate", {"action": "reload", "dialog_policy": v213.LEAVE}),
@@ -103,35 +106,37 @@ async def manual(c, tab, kind, accept):
             reject_pending(c, tab)
             if kind == "beforeunload" and not accept:
                 assert c.call("workspace_cleanup", action="check")["closed"] == 0
-        await asyncio.sleep(0.25)
         row = current(c, target)
         assert row["dialog_pending"] and row["last_dialog"] == d
         elapsed = b.ms(opened)
+        caller_pending = None
         await send(4, "Page.handleJavaScriptDialog", {"accept": accept}, sid)
         if kind == "beforeunload" and accept:
             b.wait(lambda: current(c, target) is None)
         else:
             await receive(4)
+            caller_pending = 3 not in replies
             b.wait(lambda: not current(c, target)["dialog_pending"])
-            # The decision ACK is independent of the JS caller resuming.
-            # Drain both responses before detaching this second CDP session.
-            await receive(3)
-            await send(
-                7,
-                "Runtime.evaluate",
-                {"expression": "document.readyState", "returnByValue": True},
-                sid,
-            )
-            assert (await receive(7))["result"]["value"] == "complete"
-            await send(5, "Page.disable", {}, sid)
-            await receive(5)
-            await send(6, "Target.detachFromTarget", {"sessionId": sid})
-            await receive(6)
+            if owned:
+                # Release the other CDP client directly on dialog acknowledgement.
+                await ws.close()
+                # Exercise the next real action without draining
+                # the independent JS caller. No readiness probe or grace period.
+                start = b.clock()
+                if kind == "beforeunload":
+                    assert b.fill(c, tab["lease_id"], "resumed") == "resumed"
+                else:
+                    v213.click(c, tab, "#noop")
+                immediate = b.ms(start)
         return {
             "type": kind,
             "owned": owned,
             "accepted": accept,
             "pending_ms": elapsed,
+            "caller_reply_outstanding_at_ack": caller_pending,
+            "immediate_ms": immediate
+            if owned and not (kind == "beforeunload" and accept)
+            else None,
             "browser_handler": event.get("hasBrowserHandler"),
             "rejections": 4 if owned else 0,
         }
@@ -159,7 +164,7 @@ def close_cases(c, owned):
     assert v213.physical(tab) == b.site + "/editor"
     assert b.content(c.call("read", target_id=target))["elements"]
     if owned:
-        assert v213.state(tab) == ("active", "clean")
+        assert v213.state(tab) == ("active", "dirty")
         assert b.fill(c, tab["lease_id"], "retained") == "retained"
         assert b.item_value(c, tab["lease_id"]) == "retained"
     else:

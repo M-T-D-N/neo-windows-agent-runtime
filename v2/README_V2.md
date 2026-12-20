@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.5
+# Neo Windows Agent Runtime 2.1.6
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -16,15 +16,33 @@ The installer writes one UTF-8 config.toml in the data directory. No host settin
 
 Use --config with an absolute file path or set NEO_CONFIG. An explicit file takes precedence. Mixing a file with per-field command-line overrides is rejected. A config file selects profile and state independently of inherited environment defaults. Keep it private to your Windows account. Keep compatibility aliases enabled when using workspace_cleanup for AGY task binding or Codex Stop hooks. The check and finish actions clean up eligible tabs without launching a browser. A standalone hook cannot verify cleanup without a broker. Inspect its warning and the preserved list for unfinished submissions. For inspection alone use inventory. See SKILL_V2.md for host templates.
 
+Test-pipe and smoke launches isolate the home directory and disable the bundled BrowserOS server to prevent reconciliation of user skills outside the temporary profile. Normal profile launches keep their existing behavior.
+
+## Coordinated upgrade
+
+Verify the archive first. Extract it into a fresh local agent/<version> directory beside the old version. Back up the database and settings and finish pending actions. Keep the same account and Windows session. Set startup_timeout_sec = 60 when initially configuring Codex. The upgrade preserves the existing timeout and tool approval blocks. Use absolute paths to existing files. Never edit a deployed skill directly. The only distribution path is the workspace SKILL.md through cutover.ps1 (Python 3.11+ and local WMI required).
+
+~~~powershell
+./cutover.ps1 -Config $cfg -OldRuntime $oldDir -CodexConfig $toml -McpConfig $json -SourceSkill $canonical -CodexSkill $codexCopy -AgentsSkill $agentsCopy -CodexHooks $codexHooks -AgyHooks $agyHooks -Sidecar $sidecar
+~~~
+
+This verifies SHA256SUMS, protects the runtime, updates only the two Neo command values and synchronizes both skills. The agents copy becomes read-only. Check its digest after BrowserClaw reconciliation. Each file replacement is atomic. Keep other writers idle. On a handled error the coordinator restores its own unchanged writes. A crash or failed handoff requires inspecting the lock, broker owner, settings and database before recovery. File rollback cannot undo a schema change.
+
+Win32_Process.Create starts --upgrade independently of the calling shell. With no owner it starts cold. Otherwise only the verified previous or current broker on this pipe may drain. A shim tries to break away from its parent job. If refused it starts detached inside that job, where job closure can still terminate it. Use the WMI path for such hosts. After a browser pointer switch, run the same coordinated upgrade. Verify the reported PID with --config and --probe-owner --ready, then reconnect each host. BROKER_VERSION_MISMATCH (-32010) reports both versions and PIDs when an authenticated peer rejects protocol or shared-host negotiation. Check the installed pair before retrying. State diagnostics retain broker.log and broker.log.1 up to 1 MiB each, with time, level, event, version, PID and elapsed milliseconds.
+
 ## Sharing a shim across Antigravity conversations
 
 Use the AGY template with `--client agy --shared-host` only when the host supplies the current Conversation ID on every tool call. Remove `--task-id`, `CODEX_THREAD_ID` and `AGY_CONVERSATION_ID` from that process. Run any Stop hook separately. Both shim and broker must support the shared handshake. Use a dedicated shim when the host cannot reliably provide a trusted conversation UUID.
 
 Pass the actual non-nil UUID as `arguments.task_id`, including on `workspace_cleanup` begin, check and finish. Verify `bound`, `shared_host` and the returned ID on begin. This confirms one call. It never changes the next request. Without an ID only status, tab listing, inventory and lease-free observations without file output are available. Other calls return `TASK_ID_REQUIRED`. A dedicated session rejects a conflicting ID with `TASK_SCOPE_MISMATCH` outside the existing explicit cleanup contract.
 
-Use distinct JSON-RPC IDs and correlate replies by ID. Up to 32 calls can run concurrently after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
+Use distinct JSON-RPC IDs and correlate replies by ID. Dedicated sessions support 32 concurrent calls after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
 
-## Working with 2.1.5
+## Working with 2.1.6
+
+Claimed tabs start with `dirty="unknown"` even when ephemeral. Cleanup preserves them. To return control without closing the tab, call `tabs(action="release", lease_id=…)` and verify that it becomes unmanaged. Reconcile pending submissions first. A later claim issues a new lease.
+
+Shared hosts admit 64 concurrent calls. A `SHIM_OVERLOADED` response means the call was rejected before dispatch. Reduce concurrency before sending more work.
 
 - When the user asks you to continue in a tab after manual login or partial input, identify the exact `unmanaged` tab with `tabs(action="list")`. Call `tabs(action="claim", target_id=…)` with the current `task_id` on shared hosts. Use the returned `lease_id` for `act` or `run_plan`. Claiming preserves SPA state without creating, navigating, reloading or executing script in the tab.
 - Only HTTP, HTTPS and `about:blank` are eligible. Internal URLs such as `chrome://` and `file://` return `INVALID_URL`. An `other_task` tab or a conflicting `work_key` returns `CONFLICT`. Retrying as the owner returns the original lease and metadata with `reused=true`. The default `tier="durable"` survives `workspace_cleanup`. Use `ephemeral` only when automatic closure of a clean tab is authorized.
@@ -38,14 +56,14 @@ Use distinct JSON-RPC IDs and correlate replies by ID. Up to 32 calls can run co
 - On React/Vue forms, `fill` uses `beforeinput`, the native value setter, `input` and `change` for text areas and supported inputs including `number` and `date`. Verify application state. Keep passwords, one-time codes, card fields and file inputs out of `fill`.
 - `act` and `run_plan` support `hover`, `dblclick` and `scroll`. Scroll an element, `window` or `document` by `delta_x` or `delta_y`. Pointer actions check the visible center and four quadrants. Stop on `ELEMENT_OBSCURED`. `press` accepts punctuation, combinations such as `Ctrl+/` and F1 through F12.
 - Arm `wait_event` before triggering an action. Other calls on the same tab can proceed. `navigate` tracks the destination through redirects. Use the default `wait_until="load"` or choose `domcontentloaded` and verify the required control when resources stay pending.
-- Failed initial navigation in `tabs(open)` rolls back the new target and lease. SQLite v5 persists `label` across restarts. Back up v4 before upgrading. A v4-only broker cannot open v5. WebSocket checks run every 15 seconds and start recovery after 10 seconds without inbound traffic.
+- Failed initial navigation in `tabs(open)` rolls back the new target and lease. Back up the database before upgrading to SQLite schema v6. Older brokers require a compatible backup. Startup and drain checkpoint the WAL and prune closed, expired and released leases older than 30 days. Submission and forced closure histories are retained. WebSocket checks run every 15 seconds and start recovery after 10 seconds without inbound traffic.
 - For a manual window, `open-neo.ps1` restores an existing visible or minimized browser window for that profile. With no such window it opens one. Cross-version peers require real sibling directories under `agent` named with three numeric version components, the expected executable names, matching Windows user and session, protocol version and state ID. Verify both binaries support this before switching.
 
 ## Recovery and interaction
 
 - Use `browser_status` to attach to a verified running browser without starting Chrome. Check `browser_attached`, `reattaching` and `detached_reason`. Detached tabs can reattach independently. Use `navigate` with `action=reload` for a crashed tab only when safe. Authoritative inventory expires missing leases in the current generation and retains dirty history and submission barriers.
 - Input has three stages. Before dispatch, `dispatched=false` means input was withheld. Once dispatch starts, `dispatched=true` prevents replay. Best-effort observation reports `post_state` as `present`, `element_gone`, `navigated`, `target_closed` or `dialog_opened`. Verify the actual outcome separately, including after a readback mismatch or unknown result.
-- Neo handles dialogs only on the session executing an MCP action. While idle, Chrome keeps native dialogs open for the user, including `beforeunload` from the tab close button. Wait for `dialog_pending` to clear before changing the tab.
+- Chrome keeps idle dialogs open, including `beforeunload` from the tab close button. Pause ordinary writes while `dialog_pending` is true. For the narrowly scoped Tistory saved-draft resume question see skip_saved_draft in SKILL_V2.md. This requires a current owned lease, a matching main-frame confirm, a single-use dialog ID, the exact editor URL and the caller's explicit verification of server preservation. The broker cannot verify the server copy itself. A late dialog after navigation is eligible under the same conditions.
 - During MCP actions, alerts close automatically. Use `assert_no_dialog` to fail a plan step on an alert. Confirm and prompt default to dismissal. For one authorized act or navigation, `dialog_policy` can specify `{"accept_confirm_contains":"expected text"}` for a matching confirm only, or `{"mode":"defer"}` for manual confirmation or prompt input. A closed dialog clears the wait even if its handling outcome remains unknown.
 - By default and during `workspace_cleanup`, Neo dismisses `beforeunload`. After verifying the saved or published content matches the current editor, or when the user explicitly discards those edits, close the owned tab directly with `tabs(action="close", lease_id=…, force=true, dialog_policy={"mode":"accept_beforeunload"})`. Include the current `task_id` on a shared host. Verify `closed` and tab disappearance. Force alone leaves the default dialog decision in place.
 - To leave an editor, set that policy on just the relevant `navigate`, `act` or corresponding `run_plan` step. Check the destination. The first dialog consumes the rule for this session. It dismisses confirms and prompts. Never pass a policy to cleanup, `work_item` or `work_submit`. Preserve unverified drafts at risk of loss and ask for a decision only when needed.

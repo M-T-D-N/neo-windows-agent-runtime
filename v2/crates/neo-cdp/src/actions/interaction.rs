@@ -1,28 +1,6 @@
 use super::*;
 use crate::wire::Sent;
 impl Live {
-    async fn layout(&self, sid: &str) -> Result<bool> {
-        let v = self
-            .link
-            .send(sid, "Page.getLayoutMetrics", json!({}))
-            .await?;
-        let layout = &v["cssLayoutViewport"];
-        let small = layout["clientWidth"].as_f64().context("INVALID_VIEWPORT")? < 320.0
-            || layout["clientHeight"]
-                .as_f64()
-                .context("INVALID_VIEWPORT")?
-                < 200.0;
-        if small {
-            self.link
-                .send(
-                    sid,
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({"width":1440,"height":900,"deviceScaleFactor":1,"mobile":false}),
-                )
-                .await?;
-        }
-        Ok(small)
-    }
     pub(crate) async fn denied(&self, p: &Page) -> Option<Value> {
         let now = self.link.tree.borrow().get(&p.id).cloned()?;
         if now.dialog_pending
@@ -65,13 +43,20 @@ impl Live {
         a: &Value,
     ) -> Result<Value> {
         ensure!(!p.dialog_pending && !root.dialog_pending, "DIALOG_PENDING");
-        let sid = &root.session;
-        let small = self.layout(sid).await?;
+        // javascriptDialogClosed is a browser notification, not a renderer
+        // fence. Resume the same isolated world before changing widget focus.
+        // Never change viewport metrics for input.
+        let focus = root.focus.clone().lock_owned().await;
+        if root.dialog > 0 {
+            self.evaluate_frame(root, None, "void 0".into(), false, 4)
+                .await?;
+            self.check_document(root)?;
+        }
         let sent = Sent::default();
         let run = async {
             self.link
                 .send(
-                    sid,
+                    &root.session,
                     "Emulation.setFocusEmulationEnabled",
                     json!({"enabled":true}),
                 )
@@ -92,31 +77,70 @@ impl Live {
         };
         let (confirmed, in_flight) = sent.seal();
         let dispatched = confirmed || in_flight;
-        // Unwind only overrides we installed. An unload can make the session
-        // vanish, but it cannot undo a mouse/key event sent on that session.
-        let reset = async {
-            let (focus, metrics) = tokio::join!(
-                self.link.send(
-                    sid,
-                    "Emulation.setFocusEmulationEnabled",
-                    json!({"enabled":false})
-                ),
-                async {
-                    if small {
-                        self.link
-                            .send(sid, "Emulation.clearDeviceMetricsOverride", json!({}))
-                            .await
-                    } else {
-                        Ok(Value::Null)
+        // A user-deferred dialog blocks renderer IPC. Keep ownership of the
+        // reset until the real close event. A later action cannot overtake it.
+        let link = self.link.clone();
+        let page = root.clone();
+        let dialog = p.clone();
+        let pending = link
+            .tree
+            .borrow()
+            .get(&p.id)
+            .is_some_and(|q| q.dialog_pending);
+        let reset = async move {
+            let _guard = focus;
+            let mut tree = link.tree.clone();
+            let mut lost = link.lost.clone();
+            loop {
+                if *lost.borrow() {
+                    return true;
+                }
+                {
+                    let t = tree.borrow_and_update();
+                    if t.get(&page.id).is_none_or(|q| q.session != page.session) {
+                        return true;
+                    }
+                    if t.get(&dialog.id)
+                        .is_none_or(|q| q.session != dialog.session || !q.dialog_pending)
+                    {
+                        break;
                     }
                 }
-            );
-            focus.is_ok() && metrics.is_ok()
+                tokio::select! {
+                    _=tree.changed()=>{},
+                    _=lost.changed()=>{},
+                }
+            }
+            let ack = link
+                .send(
+                    &page.session,
+                    "Emulation.setFocusEmulationEnabled",
+                    json!({"enabled":false}),
+                )
+                .await;
+            let ok = match ack {
+                Ok(_) => true,
+                Err(e) => {
+                    matches!(
+                        e.to_string().as_str(),
+                        "SESSION_DETACHED" | "TARGET_CLOSED" | "TARGET_CRASHED"
+                    ) || *link.lost.borrow()
+                        || link
+                            .tree
+                            .borrow()
+                            .get(&page.id)
+                            .is_none_or(|q| q.session != page.session)
+                }
+            };
+            if !ok {
+                eprintln!("input viewport cleanup unconfirmed")
+            }
+            ok
         };
-        // Deferred modal dialogs block renderer ACKs. Queue both resets in
-        // order but do not hold the target actor while waiting on a user.
-        if !matches!(timeout(Duration::from_millis(120), reset).await, Ok(true)) {
-            eprintln!("input viewport cleanup unconfirmed")
+        if pending {
+            tokio::spawn(reset);
+        } else if !reset.await && result.is_ok() {
+            return Ok(json!({"code":"FOCUS_RESET_FAILED","dispatched":dispatched}));
         }
         if let Some(mut denied) = self.denied(p).await {
             denied["dispatched"] = json!(dispatched);
@@ -223,19 +247,31 @@ impl Live {
         let sid = &p.session;
         let mouse = |ty: &str, button: &str, buttons: u8, count: u8| json!({"type":ty,"x":x,"y":y,"button":button,"buttons":buttons,"clickCount":count,"pointerType":"mouse"});
         let method = "Input.dispatchMouseEvent";
-        let moved = mouse("mouseMoved", "none", 0, 0);
-        let hover = a["kind"] == "hover";
-        // Address the selected renderer directly. While a minimized tab
-        // composites a fresh OOPIF the main renderer can hit only its owner.
-        if hover {
+        // A cold widget can ACK a press before routing it to the document.
+        // Prime the input route once per widget. Repeated moves to the same
+        // hidden widget are coalesced at the compositor's background rate.
+        let mut pointer = p.pointer_session.lock().await;
+        if a["kind"] == "hover" {
             p.policy.set_rule(sid, a)?;
+            return self
+                .link
+                .tracked(
+                    sid,
+                    method,
+                    mouse("mouseMoved", "none", 0, 0),
+                    4,
+                    Some(sent.clone()),
+                )
+                .await
+                .map(|_| ());
         }
-        self.link
-            .tracked(sid, method, moved, 4, hover.then(|| sent.clone()))
-            .await?;
-        if hover {
-            return Ok(());
+        if *pointer != *sid {
+            self.link
+                .send(sid, method, mouse("mouseMoved", "none", 0, 0))
+                .await?;
+            pointer.clone_from(sid);
         }
+        drop(pointer);
         let clicks = if a["kind"] == "dblclick" { 2 } else { 1 };
         for count in 1..=clicks {
             let check = self.js_in(p, ctx, "confirm", a).await?;

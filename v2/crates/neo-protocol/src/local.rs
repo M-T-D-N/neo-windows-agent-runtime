@@ -183,19 +183,194 @@ impl Drop for SpawnLock {
     }
 }
 pub fn spawn_lock(cfg: &Config) -> Result<SpawnLock> {
+    named_lock(cfg, "Spawn", 5000)
+}
+pub fn upgrade_lock(cfg: &Config) -> Result<SpawnLock> {
+    named_lock(cfg, "Upgrade", 75000)
+}
+fn named_lock(cfg: &Config, role: &str, ms: u32) -> Result<SpawnLock> {
     let sid = &cfg.sid;
     let digest = format!(
         "{:x}",
         Sha256::digest(cfg.pipe.to_ascii_lowercase().as_bytes())
     );
     let d = Descriptor::new(sid)?;
-    let name = wide(&format!(r"Local\NeoBrokerSpawn-{sid}-{digest}"));
+    let name = wide(&format!(r"Local\NeoBroker{role}-{sid}-{digest}"));
     let h = Owned(unsafe { CreateMutexW(&d.attrs(), 0, name.as_ptr()) });
     ensure!(!h.0.is_null(), "spawn mutex");
-    match unsafe { WaitForSingleObject(h.0, 5000) } {
+    match unsafe { WaitForSingleObject(h.0, ms) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(SpawnLock(h)),
         _ => bail!("spawn busy"),
     }
+}
+#[derive(Debug)]
+struct VersionMismatch(serde_json::Value);
+impl std::fmt::Display for VersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BROKER_VERSION_MISMATCH")
+    }
+}
+impl std::error::Error for VersionMismatch {}
+
+pub fn connect_broker(
+    cfg: &Config,
+    hello: &serde_json::Value,
+    single: bool,
+    cleanup: bool,
+) -> Result<File> {
+    let pipe = match cfg.connect_wait(std::time::Duration::from_millis(150)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => start_broker(cfg)?,
+        other => other?,
+    };
+    attach(cfg, hello, pipe, single, cleanup)
+}
+
+pub fn attach(
+    cfg: &Config,
+    hello: &serde_json::Value,
+    mut pipe: File,
+    single: bool,
+    cleanup: bool,
+) -> Result<File> {
+    let pid = verify_peer(&pipe, false, "neo-broker.exe")?;
+    let mut h = hello.clone();
+    h["cleanup"] = cleanup.into();
+    h["single"] = single.into();
+    h["state"] = cfg.state_id().into();
+    crate::send(&mut pipe, &h)?;
+    let ack = crate::receive(&mut pipe)?;
+    validate_ack(&ack, pid, &h)?;
+    Ok(pipe)
+}
+
+fn validate_ack(ack: &serde_json::Value, pid: u32, hello: &serde_json::Value) -> Result<()> {
+    ensure!(
+        ack["pid"] == pid && ack["state"] == hello["state"],
+        "bad handshake"
+    );
+    if ack["protocol_ver"] != crate::VERSION
+        || (hello["shared_host"] == true && ack["shared_host"] != true)
+        || ack["rejected"] == true
+    {
+        let version = ack["version"]
+            .as_str()
+            .filter(|s| s.len() <= 48 && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+        return Err(VersionMismatch(serde_json::json!({
+            "code":"BROKER_VERSION_MISMATCH","broker_pid":pid,"shim_pid":std::process::id(),
+            "broker_version":version,"shim_version":env!("CARGO_PKG_VERSION"),
+            "broker_protocol":ack["protocol_ver"].as_u64(),"shim_protocol":crate::VERSION,
+            "shared_host_requested":hello["shared_host"]==true,"shared_host_accepted":ack["shared_host"]==true
+        })).into());
+    }
+    ensure!(ack["draining"] != true, "DRAINING");
+    Ok(())
+}
+
+pub fn transport_error(id: &serde_json::Value, e: anyhow::Error) -> serde_json::Value {
+    if let Ok(mismatch) = e.downcast::<VersionMismatch>() {
+        let mut out = crate::err(id, -32010, "BROKER_VERSION_MISMATCH");
+        out["error"]["data"] = mismatch.0;
+        return out;
+    }
+    crate::err(id, -32001, "BROKER_UNAVAILABLE")
+}
+
+#[test]
+fn mismatch_requires_verified_peer_and_state() {
+    use serde_json::json;
+    let hello = json!({"state":"A","shared_host":true});
+    let mut ack = json!({"pid":42,"version":"2.1.5","protocol_ver":crate::VERSION,"state":"A","shared_host":true});
+    assert!(validate_ack(&ack, 42, &hello).is_ok());
+    for key in ["shared_host", "protocol_ver", "state", "pid"] {
+        let old = ack[key].take();
+        let result = validate_ack(&ack, 42, &hello);
+        assert!(result.is_err());
+        let Some(e) = result.err() else { continue };
+        let v = transport_error(&json!(1), e);
+        assert_eq!(
+            v["error"]["code"],
+            if matches!(key, "state" | "pid") {
+                -32001
+            } else {
+                -32010
+            }
+        );
+        ack[key] = old;
+    }
+}
+pub fn start_broker(cfg: &Config) -> Result<File> {
+    use anyhow::Context;
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let start = Instant::now();
+    let mut cmd = Command::new(sibling("neo-broker.exe")?);
+    if crate::settings::current()?.is_none() {
+        if let Some(name) = &cfg.suffix {
+            cmd.args(["--pipe-name", name]);
+        }
+        let parent = cfg.state.parent().context("state path")?;
+        cmd.arg("--state-dir").arg(parent);
+        if cfg.core_only {
+            cmd.arg("--core-only");
+        }
+    }
+    for pair in env::args_os().collect::<Vec<_>>().windows(2) {
+        if pair[0] == "--config"
+            || pair[0] == "--profile-dir"
+            || pair[0] == "--browser-exe"
+            || pair[0] == "--browser-sha256"
+        {
+            cmd.args(pair);
+        }
+    }
+    // A persistent broker must never inherit host pipes.
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        if !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    const DETACHED: u32 = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .or_else(|e| {
+            if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                cmd.creation_flags(DETACHED).spawn()
+            } else {
+                Err(e)
+            }
+        })?;
+    let budget = Duration::from_secs(2);
+    while start.elapsed() < budget {
+        match cfg.connect_wait(budget.saturating_sub(start.elapsed())) {
+            Ok(f) => return Ok(f),
+            Err(e) if matches!(e.raw_os_error(), Some(2 | 231)) => {
+                if child.try_wait()?.is_some() {
+                    bail!("broker failed")
+                };
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("broker startup deadline")
 }
 #[derive(Clone)]
 pub struct Config {

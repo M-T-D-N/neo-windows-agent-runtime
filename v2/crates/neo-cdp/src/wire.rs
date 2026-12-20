@@ -9,6 +9,7 @@ use tokio_tungstenite::{
 mod dialog;
 mod dispatch;
 mod downloads;
+mod draft;
 mod history;
 use dispatch::Dispatch;
 pub(super) use dispatch::SessionState;
@@ -72,6 +73,8 @@ pub struct Page {
     attach: Arc<Mutex<()>>,
     pub parents: Vec<crate::actions::frames::Parent>,
     pub downloads: Vec<Download>,
+    pub focus: Arc<Mutex<()>>,
+    pub pointer_session: Arc<Mutex<String>>,
     pub download_seq: u64,
     pub download_cursor: Arc<std::sync::atomic::AtomicU64>,
     pub sent: u64,
@@ -81,6 +84,9 @@ pub struct Page {
     pub loader: String,
     pub session: String,
     pub url: String,
+    // A newly created popup can be attached before Chromium publishes any
+    // URL. The redacted display value cannot distinguish that from about:blank.
+    pub url_published: bool,
     pub parent: String,
     pub kind: String,
     pub closing: Arc<std::sync::atomic::AtomicBool>,
@@ -157,11 +163,27 @@ impl Link {
         Self::with_keepalive(socket, Duration::from_secs(15), Duration::from_secs(10)).await
     }
     async fn with_keepalive(socket: &str, period: Duration, grace: Duration) -> Result<Self> {
+        Self::open(socket, period, grace, false).await
+    }
+    pub(super) async fn bulk(socket: &str) -> Result<Self> {
+        Self::open(
+            socket,
+            Duration::from_secs(15),
+            Duration::from_secs(10),
+            true,
+        )
+        .await
+    }
+    async fn open(socket: &str, period: Duration, grace: Duration, bulk: bool) -> Result<Self> {
         let (ws, _) = timeout(
             Duration::from_secs(2),
             connect_async_with_config(
                 socket,
-                Some(WebSocketConfig::default().max_frame_size(Some(64 << 20))),
+                Some(
+                    WebSocketConfig::default()
+                        .max_frame_size(Some(96 << 20))
+                        .max_message_size(Some(96 << 20)),
+                ),
                 false,
             ),
         )
@@ -197,7 +219,7 @@ impl Link {
                 let mut marker = None;
                 tokio::select! {
                   _=tokio::time::sleep_until(deadline.unwrap_or(next_ping))=>{
-                     if deadline.is_some(){break}
+                     if deadline.is_some(){eprintln!("CDP keepalive expired");break}
                      let now=tokio::time::Instant::now();
                      next_ping=now+period;
                      deadline=Some(now+grace);
@@ -205,20 +227,45 @@ impl Link {
                      continue;
                   }
                   req=rx.recv()=>{
-                     let Some((v,send,mark))=req else{break};
+                     let Some((mut v,send,mark))=req else{break};
+                     if v["method"]=="Neo.skipSavedDraft" {
+                        if send.is_closed(){continue}
+                        let sid=v["sessionId"].as_str().unwrap_or_default();
+                        let args=&v["params"];
+                        // Recheck and consume on the event loop, immediately before writing.
+                        if !state.send_if_modified(|t|t.get_mut(args["target"].as_str().unwrap_or_default())
+                            .is_some_and(|p|p.reserve_dismissal(sid,args))){
+                            let _=send.send(Err(anyhow::anyhow!("DIALOG_MISMATCH")));
+                            continue;
+                        }
+                        v=json!({"sessionId":sid,"method":"Page.handleJavaScriptDialog","params":{"accept":false}});
+                     }
                      if let Some(flag)=&mark && (send.is_closed() || !flag.claim()){continue}
                      marker=mark;
                      out.enqueue(v,Some(send));
                   }
                   data=source.next()=>{
 
-                     let Some(Ok(msg))=data else{break};
-                     if msg.is_close(){break}
+                     let msg=match data{
+                        Some(Ok(msg))=>msg,
+                        None=>{eprintln!("CDP input ended");break},
+                        Some(Err(e))=>{
+                          use tokio_tungstenite::tungstenite::Error;
+                          match e{
+                            Error::Io(v)=>eprintln!("CDP socket {:?}",v.kind()),
+                            Error::Capacity(v)=>eprintln!("CDP capacity {v}"),
+                            Error::Protocol(v)=>eprintln!("CDP protocol {v}"),
+                            _=>eprintln!("CDP input failed"),
+                          }
+                          break
+                        }
+                     };
+                     if msg.is_close(){eprintln!("CDP peer closed");break}
                      #[cfg(all(test,feature="lifecycle-fixture"))]
                      if silence.load(std::sync::atomic::Ordering::SeqCst){continue}
                      deadline=None;
                      if !msg.is_text(){continue}
-                     let Ok(v)=serde_json::from_slice::<Value>(&msg.into_data())else{break};
+                     let Ok(v)=serde_json::from_slice::<Value>(&msg.into_data())else{eprintln!("CDP invalid frame");break};
                      if let Some(id)=v["id"].as_u64(){
                         if let Some((sid,start,dispatch_us))=out.dialogs.remove(&id){
                           state.send_modify(|t|if let Some(p)=t.values_mut().find(|p|p.session==sid){
@@ -226,9 +273,11 @@ impl Link {
 
                           })
                         }
-                        out.resolve(id,&v);
+                        out.resolve(id,v);
                         continue;
                      }
+                     // The control connection alone owns auto-attach, dialogs and target state.
+                     if bulk { continue; }
                      let sid=v["sessionId"].as_str().unwrap_or_default();
                      let data=&v["params"];let info=&data["targetInfo"];
                      let method=v["method"].as_str().unwrap_or_default();
@@ -252,9 +301,14 @@ impl Link {
                                 }
                                 p.opener_id=Some(o.into());
                              }
-                             p.url=clean(info["url"].as_str().unwrap_or_default());
+                             let url = info["url"].as_str().unwrap_or_default();
+                             p.url_published = !url.is_empty();
+                             p.url = clean(url);
                              if let Some(s)=attached {
-                                if p.session!=s{out.fail(&p.session,"SESSION_DETACHED");}
+                                if p.session!=s{
+                                    if !p.session.is_empty(){eprintln!("CDP session replaced kind={kind}");}
+                                    out.fail(&p.session,"SESSION_DETACHED");
+                                }
                                 p.session=s.to_owned();p.parent=sid.to_owned();p.dialog_pending=false;
                                 p.state=SessionState::Initializing;
                              }
@@ -310,6 +364,7 @@ impl Link {
                           let mut accept=None;
                           state.send_modify(|t|if let Some(p)=t.values_mut().find(|v|v.session==sid){
                               accept=p.open_dialog(data);
+                              if accept.is_none(){p.identify_draft(data);}
                           });
                           if let Some(accept)=accept{
                              out.enqueue(json!({"sessionId":sid,"method":"Page.handleJavaScriptDialog","params":{"accept":accept}}),None);
@@ -317,6 +372,9 @@ impl Link {
                        }
                        "Page.javascriptDialogClosed"=>state.send_modify(|t|{
                            if !sid.is_empty() && let Some(p)=t.values_mut().find(|v|v.session==sid){
+                              if p.last_dialog["handled"]=="dismissal_sent" {
+                                  p.last_dialog["handled"]=json!(if data["result"]==false{"dismissed"}else{"unknown"});
+                              }
                               p.dialog_closed();
                            }
                        }),
@@ -395,6 +453,7 @@ impl Link {
                 }
             }
             dead.send_replace(true);
+            let _ = sink.close().await;
         });
         Ok(link)
     }
@@ -695,6 +754,7 @@ mod tests {
         }
         let (state, tree) = watch::channel(pages);
         let live = Live {
+            endpoint: None,
             link: Link {
                 #[cfg(feature = "lifecycle-fixture")]
                 silence: Default::default(),
@@ -710,6 +770,7 @@ mod tests {
             downloads: Default::default(),
             parking: Mutex::new(()),
             first_window: Mutex::new(()),
+            released: watch::channel(Default::default()).0,
             adopting: Mutex::new(()),
             closing_ids: watch::channel(Default::default()).0,
             leases: watch::channel(BTreeMap::from([(root.id.clone(), root.clone())])).0,

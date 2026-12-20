@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import subprocess as sp
-import time
 
 import browser as b
 import engine
@@ -255,12 +254,13 @@ def g8(c):
     b.u.ShowWindowAsync(h,4)  # SW_SHOWNOACTIVATE
     b.wait(lambda:not b.u.IsIconic(h) and b.u.IsWindowVisible(h))
     try:
-        time.sleep(.35)
-        before=int(b.item_value(c,l,"#sizes"))
-        for _ in range(10):
-            action(c,l,"#hit")
-        time.sleep(.15)
-        changes=int(b.item_value(c,l,"#sizes"))-before
+        with b.Observe(pid):
+            initial=b.geometry(h)
+            before=int(b.item_value(c,l,"#sizes"))
+            for _ in range(10):
+                action(c,l,"#hit")
+                assert b.geometry(h)==initial and not b.u.IsIconic(h)
+            changes=int(b.item_value(c,l,"#sizes"))-before
         assert changes==0 and b.item_value(c,l,"#hits")=="10",changes
     finally:
         b.u.ShowWindowAsync(h,7)
@@ -294,7 +294,7 @@ def g8(c):
         assert size<1400000 and data["mode"]=="compact" and data["ax_bytes"]>1500000
         assert any(n["role"]=="heading" for n in data["ax"])
         assert any(e["ref"]=="#start" for e in data["elements"]) and "private-value" not in str(data)
-    b.stage("G8",visible=10,resizes=changes,minimized=100,foreground_changes=obs.changes,
+    b.stage("G8",visible=10,rect=initial,geometry_changes=0,resizes=changes,minimized=100,foreground_changes=obs.changes,
             upload=up["http"],download_sha=proof["sha256"],file_dialogs=obs.dialogs,
             ax_bytes=data["ax_bytes"],compact_bytes=sizes)
     b.physical_close(c,l)
@@ -310,6 +310,9 @@ def script_popups():
                env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=150,
                creationflags=sp.CREATE_NO_WINDOW)
     (b.root/"popup-test.log").write_bytes(r.stdout)
+    trial = b.root/"trial/profile"
+    assert (trial/"fixture-home").is_dir()
+    assert not (trial/".browseros/.browserclaw/harness-integrations/skills.json").exists()
     assert r.returncode == 0 and all(mark in r.stdout for mark in
         (b"1 passed", b"SMOKE_OK", b"POPUP_OK click", b"POPUP_OK press")), r.stdout[-1000:]
     b.stage("G1_script_popup", click=True, press=True, physical_closures=2,

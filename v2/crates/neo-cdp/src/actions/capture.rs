@@ -116,6 +116,63 @@ impl Destination {
         )
     }
 }
+impl Live {
+    // Keep large frames off the multiplexed control channel. Authenticate
+    // the process both sides of the connection before sending any target id.
+    pub(super) async fn capture_socket(&self) -> Result<Link> {
+        let (launch, id) = self.endpoint.as_ref().context("NO_LISTENER")?;
+        let check = || {
+            let cfg = launch.clone();
+            tokio::task::spawn_blocking(move || cfg.identify())
+        };
+        ensure!(&check().await?? == id, "IDENTITY_CHANGED");
+        let link = Link::bulk(&id.socket).await?;
+        ensure!(
+            &check().await?? == id && !*self.link.lost.borrow(),
+            "IDENTITY_CHANGED"
+        );
+        Ok(link)
+    }
+}
+impl Link {
+    pub(super) async fn pdf_stream(&self, sid: &str, disk: bool) -> Result<Vec<u8>> {
+        let stream = self
+            .send(
+                sid,
+                "Page.printToPDF",
+                json!({"transferMode":"ReturnAsStream"}),
+            )
+            .await?;
+        let handle = req(&stream, "stream")?;
+        // Buffer only bounded decoded bytes until the second frame/security
+        // check. No partial or sensitive document reaches a temporary file.
+        let result = async {
+            let mut bytes = Vec::new();
+            loop {
+                let v = self
+                    .send(sid, "IO.read", json!({"handle":handle,"size":1048576}))
+                    .await?;
+                let data = req(&v, "data")?;
+                let chunk = if v["base64Encoded"] == true {
+                    STANDARD.decode(data)?
+                } else {
+                    data.as_bytes().to_vec()
+                };
+                check_size(bytes.len() + chunk.len(), disk)?;
+                ensure!(!chunk.is_empty() || v["eof"] == true, "EMPTY_STREAM_CHUNK");
+                bytes.extend_from_slice(&chunk);
+                if v["eof"] == true {
+                    return Ok::<_, anyhow::Error>(bytes);
+                }
+            }
+        }
+        .await;
+        let closed = self.send(sid, "IO.close", json!({"handle":handle})).await;
+        let bytes = result?;
+        closed?;
+        Ok(bytes)
+    }
+}
 pub(super) fn check_size(len: usize, disk: bool) -> Result<()> {
     ensure!(
         len < if disk { 50_000_000 } else { 2_800_000 },

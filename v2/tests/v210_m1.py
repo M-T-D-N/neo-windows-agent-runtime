@@ -109,7 +109,7 @@ def seed():
 
 
 def leases(c):
-    assert b.rows("PRAGMA user_version") == [(5,)]
+    assert b.rows("PRAGMA user_version") == [(6,)]
     upgraded = b.rows("SELECT * FROM leases WHERE task_id='prior' ORDER BY lease_id")
     assert upgraded == [(*r, None) for r in legacy]
     before = {p["targetId"] for p in b.pages()}
@@ -162,7 +162,7 @@ def peers():
             assert data["result"]["structuredContent"]["pid"] == b.broker.pid
         else:
             assert data["error"]["message"] == "BROKER_UNAVAILABLE", data
-    b.stage("H10", accepted=2, rejected=3, shim_build="2.1.5", shim_folder="2.0.5")
+    b.stage("H10", accepted=2, rejected=3, shim_build="2.1.6", shim_folder="2.0.5")
 
 
 def keepalive():
@@ -190,7 +190,7 @@ def run(c):
 
 
 if __name__ == "__main__":
-    binaries = b.root / "agent/2.1.5"
+    binaries = b.root / "agent/2.1.6"
     binaries.mkdir(parents=True)
     for name in ("neo-shim.exe", "neo-broker.exe"):
         shutil.copyfile(b.exe / name, binaries / name)

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import socket
 import threading
 
@@ -14,13 +15,13 @@ requests = {}
 def launch():
     # The test broker has prepared the empty, dedicated profile already.
     assert b.wait((b.profile / ".neo-v2-isolated").is_file) and not b.portfile.exists()
+    home = b.profile / "fixture-home"
+    home.mkdir(exist_ok=True)
     proc = b.start(
         [
             b.neo,
             "--user-data-dir=" + str(b.profile),
             "--log-net-log=" + str(trace),
-            # Keep the loopback transport probe independent of GPU compositor stalls.
-            "--disable-gpu",
             "--remote-debugging-port=0",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
@@ -30,9 +31,11 @@ def launch():
             "--disable-sync",
             "--disable-background-networking",
             "--disable-updates",
+            "--disable-browseros-server",
             "--site-per-process",
             "--no-startup-window",
-        ]
+        ],
+        env={**os.environ,"HOME":str(home),"USERPROFILE":str(home)},
     )
     assert b.wait(b.live)[0]["pid"] == proc.pid
 

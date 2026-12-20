@@ -146,7 +146,7 @@ def handoff(c, other):
     )
     assert tab["url"] == b.site + "/spa?step=3" and v213.state(tab) == (
         "active",
-        "clean",
+        "unknown",
     )
     assert original == asyncio.run(observe(target))
     assert {p["targetId"] for p in b.pages()} == ids
@@ -274,19 +274,20 @@ def run(c):
     assert durable["tier"] == "durable" and durable["url"] == "about:blank"
     temp = claim(c, external(c, b.site + "/report"), tier="ephemeral")
     check = c.call("workspace_cleanup", action="check")
-    assert check["closed"] == 1 and check["cleanupVerified"]
+    assert check["closed"] == 0 and check["cleanupVerified"]
     assert (
-        v213.state(durable) == ("active", "clean")
+        v213.state(durable) == ("active", "unknown")
         and v213.physical(durable) == "about:blank"
     )
-    assert v213.state(temp)[0] == "closed" and v213.physical(temp) is None
+    assert v213.state(temp)==("active","unknown") and v213.physical(temp)==b.site+"/report"
+    assert c.close(temp["lease_id"])["closed"]
     assert c.close(durable["lease_id"])["closed"] and v213.physical(durable) is None
     b.stage(
         "cleanup",
         shared=True,
-        durable_clean_preserved=1,
-        ephemeral_closed=1,
-        force_closed=1,
+        durable_unknown_preserved=1,
+        ephemeral_unknown_preserved=1,
+        force_closed=2,
     )
     for url in ["chrome://version/", "file:///"]:
         target = external(c, url)

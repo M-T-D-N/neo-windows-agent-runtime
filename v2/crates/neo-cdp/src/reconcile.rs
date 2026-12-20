@@ -6,11 +6,13 @@ use std::collections::HashSet;
 fn candidate<'a>(
     tree: &'a wire::Tree,
     leases: &'a BTreeMap<String, Lease>,
+    released: &HashSet<String>,
     g: i64,
 ) -> Option<(&'a Page, &'a Lease)> {
     tree.values().find_map(|p| {
         let opener = p.opener_id.as_deref()?;
-        if p.kind != "page"
+        if released.contains(&p.id)
+            || p.kind != "page"
             || p.closing.load(std::sync::atomic::Ordering::SeqCst)
             || p.state == SessionState::Closing
             || leases.values().any(|l| l.target == p.id)
@@ -29,7 +31,7 @@ impl Live {
         let tree = self.link.tree.borrow();
         let leases = self.leases.borrow();
         let closing = self.closing_ids.borrow();
-        candidate(&tree, &leases, self.g).is_some()
+        candidate(&tree, &leases, &self.released.borrow(), self.g).is_some()
             || leases.values().any(|l| {
                 l.generation == self.g && !tree.contains_key(&l.target) && !closing.contains(&l.id)
             })
@@ -52,20 +54,24 @@ impl Live {
         loop {
             let mut store = db.lock().await;
             ensure!(!*self.link.lost.borrow(), "SESSION_DETACHED");
-            let child = candidate(&self.link.tree.borrow(), &self.leases.borrow(), self.g).map(
-                |(p, parent)| Lease {
-                    id: Uuid::new_v4().simple().to_string(),
-                    task: parent.task.clone(),
-                    tier: "ephemeral".into(),
-                    work: None,
-                    label: None,
-                    target: p.id.clone(),
-                    generation: self.g,
-                    url: clean(&p.url),
-                    dirty: "clean".into(),
-                    state: "active".into(),
-                },
-            );
+            let child = candidate(
+                &self.link.tree.borrow(),
+                &self.leases.borrow(),
+                &self.released.borrow(),
+                self.g,
+            )
+            .map(|(p, parent)| Lease {
+                id: Uuid::new_v4().simple().to_string(),
+                task: parent.task.clone(),
+                tier: "ephemeral".into(),
+                work: None,
+                label: None,
+                target: p.id.clone(),
+                generation: self.g,
+                url: clean(&p.url),
+                dirty: "clean".into(),
+                state: "active".into(),
+            });
             if let Some(l) = child {
                 // The URL may have taken time to sanitize. A short-lived
                 // target can disappear without waiting for this task.

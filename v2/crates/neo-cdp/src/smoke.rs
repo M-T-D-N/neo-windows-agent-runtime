@@ -11,6 +11,7 @@ pub async fn smoke(base: &Path) -> Result<()> {
         base.join("profile"),
         settings.browser_exe.clone(),
         settings.browser_sha256.clone(),
+        true,
     )?;
     let db = Arc::new(Mutex::new(Store::open(&base.join("test.sqlite")).await?));
     let h = Arc::new(Hub {
@@ -199,10 +200,11 @@ async fn popup_actions(live: &Live, root: &Page) -> Result<()> {
                 && rows.iter().any(|q| q["targetId"] == root.id),
             "popup inventory"
         );
-        // Use the actual closed session so layout, viewport cleanup and
+        // Use the actual closed session so layout and
         // screencast cleanup all fail. The first error must survive.
         let failure = live
-            .capture_frame(&child, Ok(start))
+            .link
+            .capture_frame(&child.session, Ok(start))
             .await
             .err()
             .context("unexpected capture")?;

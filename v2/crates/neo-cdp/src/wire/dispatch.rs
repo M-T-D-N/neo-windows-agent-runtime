@@ -62,6 +62,7 @@ impl Dispatch {
         let id = self.seq;
         msg["id"] = json!(id);
         let sid = msg["sessionId"].as_str().unwrap_or_default();
+        let automatic = reply.is_none();
         if let Some(reply) = reply {
             self.pending.retain(|_, p| !p.reply.is_closed());
             self.pending.insert(
@@ -73,12 +74,12 @@ impl Dispatch {
                 },
             );
         }
-        if msg["method"] == "Page.handleJavaScriptDialog" {
+        if automatic && msg["method"] == "Page.handleJavaScriptDialog" {
             self.dialogs.insert(id, (sid.to_owned(), Instant::now(), 0));
         }
         self.batch.push(msg);
     }
-    pub(super) fn resolve(&mut self, id: u64, v: &Value) {
+    pub(super) fn resolve(&mut self, id: u64, mut v: Value) {
         if let Some(p) = self.pending.remove(&id) {
             let _ = p.reply.send(if let Some(e) = v.get("error") {
                 let msg = e["message"].as_str().unwrap_or_default();
@@ -95,7 +96,8 @@ impl Dispatch {
                     Err(anyhow::anyhow!(classify(msg)))
                 }
             } else {
-                Ok(v["result"].clone())
+                // Transfer the parsed payload, including multi-MiB PNGs, once.
+                Ok(v.get_mut("result").map(Value::take).unwrap_or_default())
             });
         }
     }
@@ -110,6 +112,9 @@ impl Dispatch {
             .filter(|(_, p)| p.sid == sid)
             .map(|(&k, _)| k)
             .collect();
+        if !ids.is_empty() {
+            eprintln!("CDP {why} cancelled {} in-flight requests", ids.len());
+        }
         for id in ids {
             if let Some(p) = self.pending.remove(&id) {
                 let _ = p.reply.send(Err(anyhow::anyhow!(why)));
@@ -135,8 +140,8 @@ mod tests {
         assert!(d.dialogs.contains_key(&2));
         d.fail("a", "TARGET_CRASHED");
         assert!(d.dialogs.is_empty());
-        d.resolve(1, &json!({"result":false}));
-        d.resolve(3, &json!({"result":true}));
+        d.resolve(1, json!({"result":false}));
+        d.resolve(3, json!({"result":true}));
         assert_eq!(
             x.await?.err().context("missing failure")?.to_string(),
             "TARGET_CRASHED"

@@ -153,11 +153,13 @@ impl<'a> Claim<'a> {
 }
 
 struct Live {
+    endpoint: Option<(Launch, identity::Identity)>,
     downloads: std::path::PathBuf,
     link: Link,
     pid: u32,
     g: i64,
     leases: watch::Sender<BTreeMap<String, Lease>>,
+    released: watch::Sender<std::collections::HashSet<String>>,
     adopting: Mutex<()>,
     parking: Mutex<()>,
     closing_ids: watch::Sender<std::collections::HashSet<String>>,
@@ -269,13 +271,16 @@ impl Hub {
             .into_iter()
             .map(|l| (l.id.clone(), l))
             .collect();
+        let released = s.released_targets(g).await?.into_iter().collect();
         drop(s);
         let live = Arc::new(Live {
+            endpoint: Some((self.cfg.clone(), identity.clone())),
             downloads,
             link,
             pid: identity.id,
             g,
             leases: watch::channel(leases).0,
+            released: watch::channel(released).0,
             adopting: Mutex::new(()),
             parking: Mutex::new(()),
             first_window: Mutex::new(()),
@@ -399,7 +404,8 @@ impl Hub {
                     break s;
                 }
                 Err(e)
-                    if matches!(e.to_string().as_str(), "NO_LISTENER" | "INVALID_ENDPOINT")
+                    if (matches!(e.to_string().as_str(), "NO_LISTENER" | "INVALID_ENDPOINT")
+                        || e.to_string() == "ENDPOINT_PUBLISHING")
                         && Instant::now() < deadline =>
                 {
                     sleep(Duration::from_millis(50)).await
@@ -474,6 +480,22 @@ impl Hub {
             let request = actions::Capture::prepare(a).await?;
             return self.live().await?.capture(a, request).await;
         }
+        if op == "tabs" && a["action"] == "release" {
+            let id = req(a, "lease_id")?;
+            ensure!(
+                !id.is_empty()
+                    && a.as_object().is_some_and(|o| o
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "task_id" | "lease_id" | "action"))),
+                "INVALID_PARAMS"
+            );
+            self.try_attach_existing().await;
+            return self
+                .active()
+                .context("LEASE_NOT_FOUND")?
+                .release(&db, task, id)
+                .await;
+        }
         if op == "tabs" && a["action"] == "claim" {
             let request = Claim::parse(a)?;
             self.try_attach_existing().await;
@@ -494,7 +516,7 @@ impl Hub {
                     return s.list(task, a);
                 }
                 "open" => return s.open(&db, task, a).await,
-                "close" => {
+                "close" | "skip_saved_draft" => {
                     s.sync_children(&db).await?;
                 }
                 _ => bail!("INVALID_PARAMS"),
@@ -547,6 +569,25 @@ impl Live {
         self.link.ready(&id).await?;
         Ok(id)
     }
+    async fn release(&self, db: &Db, task: &str, id: &str) -> Result<Value> {
+        let prior = self.owner(id, task)?;
+        let page = self.claim_page(&prior.target)?;
+        let _gate = page.gate.write().await;
+        let _adopting = self.adopting.lock().await;
+        self.sync_locked(db).await?;
+        let lease = self.owner(id, task)?;
+        self.claim_page(&lease.target)?;
+        let mut store = db.lock().await;
+        store.release(&lease).await?;
+        // Suppress automatic re-adoption when the opener is still leased.
+        self.released.send_modify(|set| {
+            set.insert(lease.target.clone());
+        });
+        self.leases.send_modify(|m| {
+            m.remove(id);
+        });
+        Ok(json!({"released":true,"target_id":lease.target,"ownership":"unmanaged"}))
+    }
     fn claim_page(&self, target: &str) -> Result<Page> {
         self.link
             .tree
@@ -579,6 +620,16 @@ impl Live {
             .await
             .map_err(|err| self.claim_page(target).err().unwrap_or(err))?;
         let _gate = page.gate.write().await;
+        // Wait for publication on the same session, without blocking adoption
+        // on unrelated tabs. Validate the raw URL exactly once after publication.
+        if page.opener_id.is_some() && !page.url_published {
+            self.link
+                .wait_session(&page, 3000, |tree| {
+                    tree.get(target)?.url_published.then_some(())
+                })
+                .await
+                .context("POPUP_URL_UNAVAILABLE")?;
+        }
         let _adopting = self.adopting.lock().await;
         self.claim_page(target)?;
         // Tree URLs are redacted. Even an internal page can look like about:blank.
@@ -619,7 +670,7 @@ impl Live {
         }
         // Open reserves a target in SQLite before publishing it. Reject claims
         // on that target or any descendant during its initial navigation.
-        if p.opener_id.is_some() {
+        if p.opener_id.is_some() && !self.released.borrow().contains(target) {
             let active = store.live_leases(self.g).await?;
             let tree = self.link.tree.borrow();
             let mut ancestor = p.opener_id.as_deref();
@@ -639,7 +690,7 @@ impl Live {
             target: target.to_owned(),
             generation: self.g,
             url: clean(raw),
-            dirty: "clean".into(),
+            dirty: "unknown".into(),
             state: "active".into(),
         };
         self.claim_page(target)?;
@@ -830,6 +881,9 @@ impl Live {
         let _guard = p.gate.write().await;
         let l = self.owner(id, task)?;
         let page = self.link.ready(&l.target).await?;
+        if op == "tabs" && a["action"] == "skip_saved_draft" {
+            return self.link.skip_saved_draft(&page, a).await;
+        }
         // The target's writer gate owns the entire MCP interval, including
         // plan assertions, focus preparation, dispatch, readback and cleanup.
         // Passive observations must leave native dialogs alone.

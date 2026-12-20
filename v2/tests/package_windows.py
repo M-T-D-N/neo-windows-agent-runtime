@@ -24,7 +24,7 @@ assert (
     sums({p.name: p.read_bytes() for p in folder.glob("*.zip")}) == (folder / "SHA256SUMS").read_bytes()
 )
 members = verify(archive)
-assert len(members) == 10 and "open-neo.ps1" in members
+assert len(members) == 12 and {"open-neo.ps1","cutover.ps1","cutover.py"} <= members.keys()
 for needle in [b"/".join([b"X:", b"Users", b"test", b"path"]), str(uuid.uuid4()).encode(), b"ghp_" + b"Z" * 32]:
     for encoded in [needle, needle.decode().encode("utf-16le")]:
         try:

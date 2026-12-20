@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod diagnostic;
 use anyhow::{Result, ensure};
 use neo_protocol::{LIMIT, VERSION, canonical, err, frame, local::*, ok, send, tool};
 use neo_store::{Event, Job, Store};
@@ -269,6 +270,9 @@ async fn router(
                     _ => {}
                 }
             }
+            if mode.test && target == "extract_many" && args["require_nonempty"] == true {
+                eprintln!("stream extract admitted");
+            }
             let result = h
                 .call(task, if cleanup { "cleanup" } else { target }, &args)
                 .await;
@@ -408,13 +412,14 @@ fn handshake_binding() {
 async fn serve(
     mut p: Pipe,
     db: Db,
-    quit: watch::Sender<bool>,
+    drain: tokio::sync::mpsc::Sender<Pipe>,
+    mut stop: watch::Receiver<bool>,
     mode: Mode,
     state_id: String,
     hub: Option<Arc<neo_cdp::Hub>>,
 ) -> Result<()> {
-    let mut stop = quit.subscribe();
-    let hello = tokio::select! {_=stop.wait_for(|v|*v)=>return Ok(()),v=timeout(DEADLINE,read(&mut p))=>v??};
+    let draining = *stop.borrow();
+    let hello = timeout(DEADLINE, read(&mut p)).await??;
     let admin = hello["client_kind"] == "admin";
     let (mut p, pid) = tokio::task::spawn_blocking(move || -> Result<_> {
         let pid = verify_peer(
@@ -429,10 +434,26 @@ async fn serve(
         Ok((p, pid))
     })
     .await??;
-    ensure!(valid_hello(&hello, pid, &state_id), "peer mismatch");
+    ensure!(
+        hello["shim_pid"] == pid && hello["state"] == state_id,
+        "peer mismatch"
+    );
+    if !valid_hello(&hello, pid, &state_id) {
+        if !admin {
+            reply(&mut p,json!({"protocol_ver":VERSION,"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"state":state_id,"shared_host":false,"rejected":true})).await?;
+            let _ = timeout(DEADLINE, p.read_u8()).await;
+        }
+        anyhow::bail!("incompatible handshake")
+    }
     if admin {
+        if hello["action"] == "ready" {
+            reply(&mut p, json!({"pid":std::process::id(),"ready":!draining})).await?;
+            let _ = timeout(DEADLINE, p.read_u8()).await;
+            return Ok(());
+        }
         ensure!(hello["action"] == "drain", "invalid control");
-        quit.send_replace(true);
+        ensure!(!draining, "already draining");
+        drain.try_send(p).map_err(|_| anyhow::anyhow!("busy"))?;
         return Ok(());
     }
     ensure!(
@@ -440,14 +461,24 @@ async fn serve(
         "client"
     );
     let single = hello["single"] == true;
+    let refuse = draining && !(single && hello["cleanup"] == true);
     let task = Uuid::parse_str(hello["task_id"].as_str().unwrap_or_default())?;
     ensure!(!task.is_nil(), "nil task");
     let task = task.to_string();
     reply(
         &mut p,
-        json!({"protocol_ver":VERSION,"pid":std::process::id(),"state":state_id,"shared_host":hello["shared_host"] == true}),
+        json!({"protocol_ver":VERSION,"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"state":state_id,"shared_host":hello["shared_host"] == true,"draining":refuse}),
     )
     .await?;
+    if refuse {
+        // Keep the named pipe alive until the peer reads the drain notice.
+        let mut byte = [0; 1];
+        ensure!(
+            timeout(DEADLINE, p.read(&mut byte)).await?? == 0,
+            "extra frame"
+        );
+        return Ok(());
+    }
     // A single-frame connection is admitted under the spawn mutex before
     // drain can start. Never cancel a reserved write, even before the first byte.
     loop {
@@ -458,10 +489,23 @@ async fn serve(
                 tokio::select! {biased; v=p.read_u8()=>v?,_=stop.wait_for(|v|*v)=>return Ok(())};
             timeout(DEADLINE, read_tail(&mut p, first)).await??
         };
+        if draining {
+            ensure!(
+                r["method"] == "session.drain_and_cleanup"
+                    || (r["method"] == "tools/call"
+                        && r["params"]["name"] == "workspace_cleanup"
+                        && r["params"]["arguments"]["action"] == "check"),
+                "not cleanup"
+            );
+        }
         ensure!(single || neo_protocol::readonly(&r), "unreserved mutation");
+        let started = std::time::Instant::now();
         let answer = router(&db, &task, &r, &hello, mode, hub.as_ref())
             .await
             .unwrap_or_else(|e| failure(&r["id"], e));
+        if answer.get("error").is_some() {
+            diagnostic::record(diagnostic::Event::RequestFailed, started);
+        }
         reply(&mut p, answer).await?;
         if single {
             // Wait for the client to consume the response and close its end.
@@ -478,12 +522,33 @@ async fn serve(
     }
 }
 
-fn request_drain(c: &Config, upgrade: bool) -> Result<Option<Pipe>> {
-    let mut p = c.connect_wait(Duration::from_millis(150))?;
+fn request_drain(c: &Config, upgrade: bool) -> Result<(SpawnLock, Option<Pipe>)> {
+    let mut gate = Some(spawn_lock(c)?);
+    let expected = env::args()
+        .skip_while(|a| a != "--expected-owner")
+        .nth(1)
+        .map(|v| v.parse::<u32>())
+        .transpose()?;
+    ensure!(
+        expected.is_some() || !env::args().any(|a| a == "--expected-owner"),
+        "missing owner"
+    );
+    let mut p = match c.connect_wait(Duration::from_millis(150)) {
+        Err(e) if upgrade && e.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(expected.is_none_or(|id| id == 0), "owner disappeared");
+            return Ok((
+                gate.take()
+                    .ok_or_else(|| anyhow::anyhow!("handoff guard"))?,
+                Some(listen(c, true)?),
+            ));
+        }
+        result => result?,
+    };
     let pid = verify_peer(&p, false, "neo-broker.exe")?;
+    ensure!(expected.is_none_or(|id| id == pid), "owner changed");
     // Do not overlap pipe instances across broker PIDs. Windows reports
     // the original creator PID even after it exits until the last instance
-    // closes. Keep the spawn mutex until a new FIRST_PIPE_INSTANCE is ready.
+    // closes. Protect only handoff, not the long drain, with the spawn mutex.
     let process = unsafe {
         OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -501,6 +566,17 @@ fn request_drain(c: &Config, upgrade: bool) -> Result<Option<Pipe>> {
             &mut p,
             &json!({"client_kind":"admin","action":"drain","state":c.state_id(),"shim_pid":std::process::id(),"protocol_ver":VERSION}),
         )?;
+        // Older peers close the admin pipe immediately and require the
+        // original exclusive handoff. A phased peer keeps serving Stop.
+        if neo_protocol::receive(&mut p).is_ok_and(|v| v["phase"] == "draining") {
+            drop(gate.take());
+            ensure!(
+                neo_protocol::receive(&mut p)?["phase"] == "ready",
+                "drain not ready"
+            );
+            gate = Some(spawn_lock(c)?);
+            send(&mut p, &json!({"phase":"handoff"}))?;
+        }
         drop(p);
         let mut code = 259;
         unsafe {
@@ -517,6 +593,7 @@ fn request_drain(c: &Config, upgrade: bool) -> Result<Option<Pipe>> {
         CloseHandle(process);
     }
     result?;
+    let lock = gate.ok_or_else(|| anyhow::anyhow!("handoff guard"))?;
     if upgrade {
         let next = listen(c, true)?;
         if c.test_pipe() {
@@ -525,9 +602,9 @@ fn request_drain(c: &Config, upgrade: bool) -> Result<Option<Pipe>> {
                 std::process::id()
             );
         }
-        Ok(Some(next))
+        Ok((lock, Some(next)))
     } else {
-        Ok(None)
+        Ok((lock, None))
     }
 }
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -546,6 +623,26 @@ async fn run() -> Result<()> {
         return neo_cdp::smoke(std::path::Path::new(&base)).await;
     }
     let flag = |k: &str| env::args().any(|a| a == k);
+    if flag("--probe-owner") {
+        let pid = match cfg.connect_wait(Duration::from_millis(150)) {
+            Ok(mut p) => {
+                let pid = verify_peer(&p, false, "neo-broker.exe")?;
+                if flag("--ready") {
+                    send(
+                        &mut p,
+                        &json!({"client_kind":"admin","action":"ready","state":cfg.state_id(),"shim_pid":std::process::id(),"protocol_ver":VERSION}),
+                    )?;
+                    let ack = neo_protocol::receive(&mut p)?;
+                    ensure!(ack["pid"] == pid && ack["ready"] == true, "not ready");
+                }
+                pid
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        println!("{pid}");
+        return Ok(());
+    }
     let fixture = flag("--hold-test-submit");
     ensure!(
         !fixture || cfg.test_pipe(),
@@ -555,8 +652,8 @@ async fn run() -> Result<()> {
     let shutdown = flag("--shutdown");
     ensure!(!(upgrade && shutdown), "incompatible options");
     let (lock, receiver) = if upgrade || shutdown {
-        let lock = spawn_lock(&cfg)?;
-        let receiver = request_drain(&cfg, upgrade)?;
+        let _upgrade = upgrade_lock(&cfg)?;
+        let (lock, receiver) = request_drain(&cfg, upgrade)?;
         if shutdown {
             return Ok(());
         }
@@ -571,6 +668,7 @@ async fn run() -> Result<()> {
         .create(true)
         .truncate(false)
         .open(cfg.state.join("writer.lock"))?;
+    let started = std::time::Instant::now();
     let store = Store::open(&cfg.state.join("broker.sqlite")).await?;
     let mode = Mode {
         generation: store.generation,
@@ -584,35 +682,53 @@ async fn run() -> Result<()> {
         Some(p) => p,
         None => listen(&cfg, true)?,
     };
+    diagnostic::start(&cfg.state, started);
     drop(lock);
-    let (quit, mut rx) = watch::channel(false);
+    let (quit, rx) = watch::channel(false);
+    let (drain, mut control) = tokio::sync::mpsc::channel(1);
     let mut tasks = JoinSet::new();
     if let Some(h) = hub.clone() {
         tasks.spawn(async move {
             h.try_attach_existing().await;
         });
     }
+    let mut admin = None;
+    let mut finishing = None;
+    let mut deadline = None;
     loop {
         tokio::select! {biased;
-         _=rx.wait_for(|v|*v)=>break,
+         Some(mut p)=control.recv(), if admin.is_none() && finishing.is_none()=>{
+            quit.send_replace(true);
+            diagnostic::record(diagnostic::Event::Draining,started);
+            if cfg.test_pipe(){eprintln!("drain started pid={}",std::process::id());}
+            deadline=Some(tokio::time::Instant::now()+Duration::from_secs(65));
+            if reply(&mut p,json!({"phase":"draining"})).await.is_err(){break}
+            admin=Some(p);
+         }
+         _=async{if let Some(at)=deadline{tokio::time::sleep_until(at).await}},if deadline.is_some()=>anyhow::bail!("drain deadline"),
          Some(done)=tasks.join_next()=>{done?;},
+         _=async{},if admin.is_some() && tasks.is_empty()=>{
+            let mut p=admin.take().ok_or_else(||anyhow::anyhow!("admin"))?;
+            if reply(&mut p,json!({"phase":"ready"})).await.is_err(){break}
+            finishing=Some(tokio::spawn(async move {timeout(DEADLINE,read(&mut p)).await}));
+         }
+         _=async{if let Some(f)=&mut finishing{let _=f.await;}},if finishing.is_some()=>break,
          connected=server.connect()=>{
           connected?;
           let pipe=server;
           server=listen(&cfg,false)?;
           let data=db.clone();let browser=hub.clone();
-          let signal=quit.clone();let id=cfg.state_id();
+          let signal=drain.clone();let id=cfg.state_id();
+          let stop=rx.clone();
           tasks.spawn(async move {
-           if let Err(e)=serve(pipe,data,signal,mode,id,browser).await
+           if let Err(e)=serve(pipe,data,signal,stop,mode,id,browser).await
             && !e.downcast_ref::<std::io::Error>().is_some_and(|e|matches!(e.kind(),std::io::ErrorKind::UnexpectedEof|std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::ConnectionReset)){
               eprintln!("session rejected or unavailable");
+              diagnostic::record(diagnostic::Event::Rejected,started);
             }
           });
          }
         }
-    }
-    if cfg.test_pipe() {
-        eprintln!("drain started pid={}", std::process::id())
     }
     drop(server);
     timeout(Duration::from_secs(65), async {
@@ -628,7 +744,16 @@ async fn run() -> Result<()> {
     let store = Arc::try_unwrap(db)
         .map_err(|_| anyhow::anyhow!("writer busy"))?
         .into_inner();
-    store.drain().await
+    let result = store.drain().await;
+    diagnostic::record(
+        if result.is_ok() {
+            diagnostic::Event::Stopped
+        } else {
+            diagnostic::Event::DrainFailed
+        },
+        started,
+    );
+    result
 }
 #[cfg(test)]
 mod tests {

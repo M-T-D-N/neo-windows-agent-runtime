@@ -87,7 +87,7 @@ impl Store {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        ensure!((0..=5).contains(&version), "unsupported schema");
+        ensure!((0..=6).contains(&version), "unsupported schema");
         if version == 0 {
             let ddl = include_str!("schema.sql")
                 .split_once("CREATE TABLE")
@@ -104,24 +104,26 @@ impl Store {
             sqlx::query("ALTER TABLE leases ADD COLUMN label TEXT")
                 .execute(&mut *tx)
                 .await?;
-            sqlx::raw_sql(
-                "DROP TRIGGER IF EXISTS lease_INSERT;DROP TRIGGER IF EXISTS lease_UPDATE;",
-            )
-            .execute(&mut *tx)
-            .await?;
+        }
+        if version < 6 {
+            sqlx::raw_sql(include_str!("v6.sql"))
+                .execute(&mut *tx)
+                .await?;
             sqlx::raw_sql(include_str!("leases.sql"))
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("PRAGMA user_version=5")
+            sqlx::query("PRAGMA user_version=6")
                 .execute(&mut *tx)
                 .await?;
         }
-        let count:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('initial_guard','transition_guard','immutable_history','lease_INSERT','lease_UPDATE')").fetch_one(&mut *tx).await?;
-        ensure!(count == 5, "missing guard");
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('initial_guard','transition_guard','immutable_history','lease_INSERT','lease_UPDATE','receipt_guard','receipt_keep','receipt_fixed')").fetch_one(&mut *tx).await?;
+        ensure!(count == 8, "missing guard");
         let generation:i64=sqlx::query_scalar("INSERT INTO runtime_meta VALUES('broker_generation','1',?) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1,updated_at_ms=excluded.updated_at_ms RETURNING CAST(value AS INTEGER)").bind(now()).fetch_one(&mut *tx).await?;
         sqlx::query("UPDATE idempotency_ledger SET state='NEEDS_RECONCILIATION',updated_at_ms=? WHERE state='SUBMITTING'").bind(now()).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(Self { db, generation })
+        let mut store = Self { db, generation };
+        store.maintain().await?;
+        Ok(store)
     }
     pub async fn status(&mut self, j: &Job<'_>) -> Result<(String, Option<String>)> {
         let row=sqlx::query_as("SELECT state,remote_object_id FROM idempotency_ledger WHERE idempotency_key=? AND work_key=? AND owner_task_id=?")
@@ -223,11 +225,21 @@ impl Store {
         v["browser_attached"] = json!(false);
         Ok(v)
     }
-    pub async fn drain(mut self) -> Result<()> {
+    async fn maintain(&mut self) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM leases WHERE state IN ('closed','expired','released') AND updated_at_ms<?",
+        )
+        .bind(now() - 30_i64 * 86400000)
+        .execute(&mut self.db)
+        .await?;
         let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
             .fetch_one(&mut self.db)
             .await?;
         ensure!(busy == 0, "checkpoint busy");
+        Ok(())
+    }
+    pub async fn drain(mut self) -> Result<()> {
+        self.maintain().await?;
         self.db.close().await?;
         Ok(())
     }

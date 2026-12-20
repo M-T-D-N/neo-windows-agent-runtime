@@ -1,9 +1,3 @@
-CREATE TABLE IF NOT EXISTS forced_closures(
- lease_id TEXT PRIMARY KEY REFERENCES leases(lease_id),
- target_id TEXT NOT NULL,
- browser_generation INTEGER NOT NULL,
- confirmed_ms INTEGER NOT NULL
-);
 CREATE UNIQUE INDEX IF NOT EXISTS unique_live_target ON leases(browser_generation,target_id) WHERE state='active';
 CREATE TRIGGER IF NOT EXISTS lease_INSERT BEFORE INSERT ON leases
 WHEN (NEW.label IS NOT NULL AND (
@@ -26,6 +20,7 @@ WHEN (NEW.label IS NOT NULL AND (
  OR instr(lower(replace(replace(replace(NEW.last_safe_url,'?','&'),'#','&'),';','&')),'&access_token=')>0
  OR instr(lower(replace(replace(replace(NEW.last_safe_url,'?','&'),'#','&'),';','&')),'&api_key=')>0
  OR instr(lower(replace(replace(replace(NEW.last_safe_url,'?','&'),'#','&'),';','&')),'&refresh_token=')>0
+ OR EXISTS(SELECT 1 FROM forced_closures WHERE lease_id=NEW.lease_id)
  OR NEW.state<>'active' OR EXISTS(SELECT 1 FROM leases WHERE lease_id=NEW.lease_id OR (state='active' AND (work_key=NEW.work_key OR (target_id=NEW.target_id AND browser_generation=NEW.browser_generation))))
 BEGIN SELECT RAISE(ABORT,'unsafe lease'); END;
 CREATE TRIGGER IF NOT EXISTS lease_UPDATE BEFORE UPDATE ON leases
@@ -51,7 +46,10 @@ WHEN NEW.label IS NOT OLD.label OR (NEW.label IS NOT NULL AND (
  OR instr(lower(replace(replace(replace(NEW.last_safe_url,'?','&'),'#','&'),';','&')),'&refresh_token=')>0
  OR OLD.lease_id<>NEW.lease_id OR OLD.task_id<>NEW.task_id OR OLD.target_id<>NEW.target_id
  OR OLD.browser_generation<>NEW.browser_generation OR OLD.work_key IS NOT NEW.work_key OR OLD.tier<>NEW.tier
- OR OLD.state IN ('closed','expired') OR (NEW.state='closed' AND OLD.dirty_state<>'clean' AND NOT EXISTS(
+ OR (NEW.state='released' AND (OLD.state<>'active' OR EXISTS(
+   SELECT 1 FROM idempotency_ledger WHERE state IN ('SUBMITTING','NEEDS_RECONCILIATION')
+    AND (work_key=OLD.work_key OR (OLD.work_key IS NULL AND owner_task_id=OLD.task_id)))))
+ OR OLD.state IN ('closed','expired','released') OR (NEW.state='closed' AND OLD.dirty_state<>'clean' AND NOT EXISTS(
    SELECT 1 FROM forced_closures WHERE lease_id=OLD.lease_id AND target_id=OLD.target_id AND browser_generation=OLD.browser_generation
  ))
 BEGIN SELECT RAISE(ABORT,'unsafe lease'); END;

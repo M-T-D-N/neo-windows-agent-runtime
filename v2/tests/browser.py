@@ -7,6 +7,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -76,9 +77,10 @@ def wait(fn, seconds=6):
     raise TimeoutError(fn.__name__)
 
 
-def start(command):
+def start(command, *, env=None):
     p = sp.Popen(
         command,
+        env=env,
         creationflags=sp.CREATE_NO_WINDOW,
         stdin=sp.PIPE,
         stdout=sp.PIPE,
@@ -109,6 +111,7 @@ class Client:
         clients.append(self)
 
     def raw(self, n, **a):
+        check_health()
         self.p.stdin.write(
             json.dumps(
                 {
@@ -121,7 +124,9 @@ class Client:
             + b"\n"
         )
         self.p.stdin.flush()
-        return json.loads(self.p.stdout.readline())
+        reply = json.loads(self.p.stdout.readline())
+        check_health()
+        return reply
 
     def call(self, n, **a):
         r = self.raw(n, **a)
@@ -130,15 +135,18 @@ class Client:
         return r["result"]["structuredContent"]
 
     def hook(self):
-        r = sp.run(
+        t = clock()
+        with sp.Popen(
             [exe / "neo-shim.exe", *args, "--stop-hook", "--task-id", self.task],
             stdout=sp.PIPE,
             stderr=log,
-            timeout=6,
             creationflags=sp.CREATE_NO_WINDOW,
-            check=True,
-        )
-        return json.loads(r.stdout)
+        ) as p:
+            created = ms(t)
+            payload, _ = p.communicate(timeout=6)
+            assert p.returncode == 0
+        result.setdefault("hook_timing", []).append({"spawn_ms": created, "total_ms": ms(t)})
+        return json.loads(payload)
 
     def new(self, path="/", **kw):
         return self.call(
@@ -166,7 +174,12 @@ def content(v):
 def live():
     if not portfile.exists():
         return None
-    lines = portfile.read_text().splitlines()
+    try:
+        lines = portfile.read_text().splitlines()
+    except PermissionError as e:
+        if e.winerror != 32:
+            raise
+        return None
     if len(lines) != 2:
         return None
     port = int(lines[0])
@@ -441,12 +454,35 @@ def browser_hwnd(pid):
     return found[0] if len(found) == 1 else None
 
 
+violations = threading.Event()
+checked = 0
+
+
+def check_health():
+    global checked
+    assert not violations.is_set(), "foreground violation (see foreground.jsonl)"
+    path = root / "events.log"
+    if path.exists() and path.stat().st_size > checked:
+        with path.open("rb") as f:
+            f.seek(max(0, checked - 40))
+            assert b"input viewport cleanup unconfirmed" not in f.read()
+            checked = f.tell()
+
+
+def geometry(h):
+    rect = wt.RECT()
+    assert u.GetWindowRect(wt.HWND(h), ct.byref(rect))
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
 class Observe:
     def __init__(self, pid):
         self.stop = threading.Event()
         self.ready = threading.Event()
         self.changes = 0
         self.events = []
+        self.initial = None
+        self.started = None
         self.dialogs = 0
         self.pid = pid
         self.thread = threading.Thread(target=self.observe, daemon=True)
@@ -458,7 +494,29 @@ class Observe:
         def callback(_h, event, h, _obj, _child, _tid, _time):
             if event == 3:
                 self.changes += 1
-                self.events.append(dict(ms=_time, hwnd=h, pid=owner(h), neo=owner(h)==self.pid, iconic=bool(u.IsIconic(h))))
+                pid = owner(h)
+                # A transient window can be gone before WinEvent delivery.
+                k = ct.WinDLL("kernel32")
+                k.OpenThread.restype = wt.HANDLE
+                thread = k.OpenThread(0x0800, False, _tid)
+                if thread:
+                    pid = pid or k.GetProcessIdOfThread(wt.HANDLE(thread))
+                    k.CloseHandle(wt.HANDLE(thread))
+                try:
+                    image = psutil.Process(pid).name() if pid else "<exited>"
+                except psutil.Error:
+                    image = "<exited>"
+                handle = wt.HWND(h)
+                title = ct.create_unicode_buffer(u.GetWindowTextLengthW(handle) + 1)
+                u.GetWindowTextW(handle, title, len(title))
+                event_info = dict(ms=_time, hwnd=h, tid=_tid, window_class=cls(h), pid=pid, exe=image,
+                    title=re.sub(r"https?://\S+|\S+@\S+", "[redacted]", title.value),
+                    neo=pid == self.pid or image.lower()=="chrome.exe", fixture=pid==self.pid,
+                    iconic=bool(u.IsIconic(h)))
+                self.events.append(event_info)
+                with (root / "foreground.jsonl").open("a", encoding="utf8") as f:
+                    print(json.dumps(event_info), file=f)
+                violations.set()
             if event == 0x8002 and owner(h) == self.pid and cls(h) == "#32770":
                 self.dialogs += 1
 
@@ -466,12 +524,16 @@ class Observe:
         u.UnhookWinEvent.argtypes = [wt.HANDLE]
         hooks = [u.SetWinEventHook(n, n, None, callback, 0, 0, 0) for n in (3, 0x8002)]
         assert all(hooks)
+        self.started = ct.windll.kernel32.GetTickCount64()
+        self.initial = u.GetForegroundWindow()
         self.ready.set()
         msg = wt.MSG()
-        while not self.stop.is_set():
+        while True:
             while u.PeekMessageW(ct.byref(msg), None, 0, 0, 1):
                 u.TranslateMessage(ct.byref(msg))
                 u.DispatchMessageW(ct.byref(msg))
+            if self.stop.is_set():
+                break
             self.stop.wait(0.001)
         for h in hooks:
             u.UnhookWinEvent(h)
@@ -484,6 +546,12 @@ class Observe:
     def __exit__(self, *_):
         self.stop.set()
         self.thread.join(2)
+        final = u.GetForegroundWindow()
+        result.setdefault("foreground", []).append(
+            dict(pid=self.pid, started_ms=self.started, ended_ms=ct.windll.kernel32.GetTickCount64(), initial=self.initial, final=final, events=self.events)
+        )
+        assert self.initial == final, (self.initial, final)
+        assert not self.thread.is_alive() and not self.changes, "see foreground.jsonl"
 
 
 def stage(num, **v):
@@ -517,19 +585,25 @@ def security(c):
     fake = f"{site.split(':')[-1]}\n/devtools/browser/{uuid.uuid4()}"
     portfile.write_text(fake)
     try:
-        first = c.new("")
-        assert before == identity(os.getpid()) and live()[0]["pid"] != before["pid"]
-        pid=live()[0]["pid"]
-        h=wait(lambda: browser_hwnd(pid))
-        assert u.IsIconic(h) and owner(u.GetForegroundWindow()) != pid
-        stage("cold_start",minimized=True,foreground=False)
+        with Observe(0) as obs:
+            first = c.new("")
+            assert before == identity(os.getpid()) and live()[0]["pid"] != before["pid"]
+            pid=live()[0]["pid"]
+            h=wait(lambda: browser_hwnd(pid))
+            assert u.IsIconic(h) and owner(u.GetForegroundWindow()) != pid
+        stage("cold_start",minimized=True,foreground=False,pid=pid,events=obs.events)
         physical_close(c, first["lease_id"])
         stage(
             6, stale="foreign listener", auto_recovered=True, foreign_pid_untouched=True
         )
     finally:
-        if portfile.exists() and portfile.read_text() == fake:
-            portfile.unlink()
+        if portfile.exists():
+            try:
+                if portfile.read_text() == fake:
+                    portfile.unlink()
+            except PermissionError as e:
+                if e.winerror != 32:
+                    raise
     l = c.new("/secret?token=never-plain")["lease_id"]
     r = c.call("snapshot", lease_id=l)
     data = content(r)
@@ -1208,6 +1282,7 @@ def main():
                 raise RuntimeError("broker startup")
             c = Client()
             run(c)
+            check_health()
             result["completed"] = True
         finally:
             save()
@@ -1222,6 +1297,9 @@ def main():
                 server.shutdown()
                 save()
                 print("shutdown", broker.returncode, flush=True)
+                check_health()
+                integrations = profile / ".browseros/.browserclaw/harness-integrations/skills.json"
+                assert not integrations.exists(), "test browser reconciled host skills"
 
 
 if __name__ == "__main__":

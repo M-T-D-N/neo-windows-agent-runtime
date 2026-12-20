@@ -137,6 +137,21 @@ impl Store {
         tx.commit().await?;
         Ok(())
     }
+    pub async fn released_targets(&mut self, g: i64) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT target_id FROM leases WHERE browser_generation=? AND state='released'",
+        )
+        .bind(g)
+        .fetch_all(&mut self.db)
+        .await?)
+    }
+    pub async fn release(&mut self, l: &Lease) -> Result<()> {
+        let n=sqlx::query("UPDATE leases SET state='released',updated_at_ms=? WHERE lease_id=? AND task_id=? AND target_id=? AND browser_generation=? AND state='active'
+          AND NOT EXISTS(SELECT 1 FROM idempotency_ledger i WHERE i.state IN ('SUBMITTING','NEEDS_RECONCILIATION') AND (i.work_key=leases.work_key OR (leases.work_key IS NULL AND i.owner_task_id=leases.task_id)))")
+          .bind(now()).bind(&l.id).bind(&l.task).bind(&l.target).bind(l.generation).execute(&mut self.db).await?;
+        ensure!(n.rows_affected() == 1, "SUBMISSION_PRESERVED");
+        Ok(())
+    }
     pub async fn expire_lease(&mut self, l: &Lease) -> Result<()> {
         self.change_lease(l, "expired", &l.url, &l.dirty).await
     }
@@ -197,6 +212,81 @@ impl Store {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn v5_release_history_and_checkpoint() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("neo-v5-{}-{}.sqlite", std::process::id(), now()));
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut db = SqliteConnection::connect_with(&opts).await?;
+        sqlx::raw_sql(include_str!("schema.sql"))
+            .execute(&mut db)
+            .await?;
+        sqlx::raw_sql(include_str!("guards.sql"))
+            .execute(&mut db)
+            .await?;
+        sqlx::raw_sql("ALTER TABLE leases ADD COLUMN label TEXT;
+        INSERT INTO leases VALUES('L','T','durable','W','A',1,'about:blank','unknown','active',1,2,'작업');
+        INSERT INTO leases VALUES('P','T','durable',NULL,'B',1,'about:blank','dirty','parked',3,4,'보존');
+        INSERT INTO leases VALUES('C','T','ephemeral',NULL,'C',1,'about:blank','dirty','closed',5,unixepoch()*1000,'closed');
+        CREATE TABLE forced_closures(lease_id TEXT PRIMARY KEY REFERENCES leases(lease_id),target_id TEXT NOT NULL,browser_generation INTEGER NOT NULL,confirmed_ms INTEGER NOT NULL);
+        INSERT INTO forced_closures VALUES('C','C',1,6);
+        INSERT INTO idempotency_ledger VALUES(lower(hex(zeroblob(32))),'W','T','PREPARED',NULL,NULL,NULL,'{}',1);
+        PRAGMA user_version=5;").execute(&mut db).await?;
+        db.close().await?;
+        let mut s = Store::open(&path).await?;
+        let wal = path.with_extension("sqlite-wal");
+        assert_eq!(std::fs::metadata(&wal)?.len(), 0);
+        let mut rows = s.list_leases("T").await?;
+        rows.sort_by_key(|l| l.target.clone());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].label.as_deref(), Some("작업"));
+        assert_eq!(rows[1].label.as_deref(), Some("보존"));
+        assert_eq!(rows[2].state, "closed");
+        for state in ["SUBMITTING", "NEEDS_RECONCILIATION"] {
+            sqlx::query("UPDATE idempotency_ledger SET state=?")
+                .bind(state)
+                .execute(&mut s.db)
+                .await?;
+            assert!(s.release(&rows[0]).await.is_err());
+            assert!(
+                sqlx::query("UPDATE leases SET state='released' WHERE lease_id='L'")
+                    .execute(&mut s.db)
+                    .await
+                    .is_err()
+            );
+        }
+        sqlx::raw_sql("INSERT INTO leases VALUES('X','T','durable',NULL,'X',1,'about:blank','dirty','active',1,2,NULL);
+        INSERT INTO forced_closures VALUES('X','X',1,2);
+        UPDATE leases SET state='closed' WHERE lease_id='X';
+        INSERT INTO leases VALUES('Y','T','durable',NULL,'Y',1,'about:blank','clean','active',1,2,NULL);
+        UPDATE leases SET state='expired' WHERE lease_id='Y';
+        INSERT INTO leases VALUES('Z','T','durable','Z','Z',1,'about:blank','unknown','active',1,2,NULL);
+        UPDATE leases SET state='released' WHERE lease_id='Z';").execute(&mut s.db).await?;
+        assert_eq!(s.list_leases("T").await?.len(), 6);
+        s.drain().await?;
+        assert!(!wal.exists() || std::fs::metadata(wal)?.len() == 0);
+        let mut db = SqliteConnection::connect_with(&opts).await?;
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM leases),(SELECT count(*) FROM forced_closures),(SELECT count(*) FROM idempotency_ledger)").fetch_one(&mut db).await?;
+        assert_eq!(counts, (3, 2, 1));
+        assert!(
+            sqlx::query("DELETE FROM forced_closures")
+                .execute(&mut db)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&mut db)
+                .await?
+                .is_empty()
+        );
+        db.close().await?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn v4_upgrade_preserves_leases_and_guards() -> Result<()> {
         let path =
             std::env::temp_dir().join(format!("neo-v4-{}-{}.sqlite", std::process::id(), now()));
@@ -213,7 +303,7 @@ mod tests {
             .execute(&mut db)
             .await?;
         sqlx::raw_sql("INSERT INTO leases VALUES('L','T','durable','W','A',1,'about:blank','dirty','active',1,2);
-          INSERT INTO leases VALUES('P','T','ephemeral',NULL,'B',1,'about:blank','clean','closed',3,4);
+          INSERT INTO leases VALUES('P','T','ephemeral',NULL,'B',1,'about:blank','clean','closed',3,unixepoch()*1000);
           CREATE TRIGGER lease_INSERT BEFORE INSERT ON leases BEGIN SELECT RAISE(ABORT,'old insert'); END;
           CREATE TRIGGER lease_UPDATE BEFORE UPDATE ON leases BEGIN SELECT RAISE(ABORT,'old update'); END;
           PRAGMA user_version=4;").execute(&mut db).await?;
@@ -222,7 +312,7 @@ mod tests {
         let v: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut store.db)
             .await?;
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         let rows = store.list_leases("T").await?;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].dirty, "dirty");

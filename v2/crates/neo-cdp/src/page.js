@@ -20,12 +20,28 @@ async a=>{
  if(!selected.node)return selected;
  if(a.op==='scope')return selected.node;
  const fields=[], roots=[selected.node],frameIndexes=[];
+ const icons=new Set();
+ const native=new Set(['input','textarea','button','a','select']);
+ function closeControl(e){
+    if(icons.size>=12 || a.op==='sensitive' || !['div','span','img'].includes(e.localName))return false;
+    const named=e.classList.contains('ant-modal-close')||
+       ['aria-label','title','alt','data-tooltip'].some(k=>/^(close|닫기|창 닫기|close dialog)$/i.test(e.getAttribute(k)?.trim()||''));
+    if(!named && !e.hasAttribute('tabindex'))return false;
+    if(e.closest('a,button,[inert],[aria-hidden=true],[aria-disabled=true],[contenteditable],[role=button]')||sensitive(e))return false;
+    if(!named && !(e.tabIndex>=0 && e.closest('dialog,[role=dialog],[aria-modal=true],.ant-modal,.modal')))return false;
+    for(let p=e.parentElement;p;p=p.parentElement)if(icons.has(p))return false;
+    const css=getComputedStyle(e);
+    if(css.visibility!=='visible'||css.pointerEvents==='none'||!e.getClientRects().length||(!named&&css.cursor!=='pointer'))return false;
+    icons.add(e);return true;
+ }
  function visit(n){
     if(n.shadowRoot)roots.push(n.shadowRoot);
     if(scoped&&n.matches('iframe,frame')){
       for(let i=0;i<frames.length;i++)if(frames[i]===n.contentWindow)frameIndexes.push(i);
     }
-    if(n.matches('input,textarea,button,a,select,[contenteditable]:not([contenteditable="false" i]),[autocomplete],[role="button" i],[role="link" i],[role="textbox" i],[role="menuitem" i],[role="tab" i],[role="checkbox" i],[role="combobox" i]'))fields.push(n);
+    if(native.has(n.localName)){fields.push(n);return}
+    if(!n.hasAttributes())return;
+    if(n.matches('[contenteditable]:not([contenteditable="false" i]),[autocomplete],[role="button" i],[role="link" i],[role="textbox" i],[role="menuitem" i],[role="tab" i],[role="checkbox" i],[role="combobox" i]')||closeControl(n))fields.push(n);
  }
  if(['read','snapshot','sensitive'].includes(a.op)){
     if(scoped)visit(selected.node);
@@ -66,9 +82,10 @@ async a=>{
    return {...(scoped&&a.op==='snapshot'?{frameIndexes}:{}),text:content,elements:fields.map(e=>{
       let path=unique(e);
       for(let r=e.getRootNode();r.host;r=r.host.getRootNode())path=unique(r.host)+' >>> '+path;
-      const role=e.getAttribute('role')||e.localName;
-      const label=sensitive(e)?'[masked]':redact(['aria-label','data-tooltip','title'].map(k=>e.getAttribute(k)?.trim()).find(Boolean)||text(e).trim()||role.trim()||e.localName).slice(0,512);
-      return {ref:redact(path),role:redact(role),label,value:sensitive(e)?'[masked]':redact((e.matches('button,a')?text(e):(e.value??text(e))))}
+      const role=icons.has(e)?'button':e.getAttribute('role')||e.localName;
+      const label=sensitive(e)?'[masked]':redact(['aria-label','data-tooltip','title','alt'].map(k=>e.getAttribute(k)?.trim()).find(Boolean)||text(e).trim()||(icons.has(e)&&e.classList.contains('ant-modal-close')?'Close':role.trim())||e.localName).slice(0,512);
+      const value=sensitive(e)?'[masked]':icons.has(e)?text(e).slice(0,512):redact(e.isContentEditable?lines(e):e.matches('button,a')?text(e):(e.value??text(e)));
+      return {ref:redact(path),role:redact(role),label,value}
    })};
  }
  if(a.op==='image'){

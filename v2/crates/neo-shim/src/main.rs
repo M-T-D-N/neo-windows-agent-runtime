@@ -1,14 +1,16 @@
 #![windows_subsystem = "windows"]
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use neo_protocol::{err, frame, local::*, readonly, receive, send};
 use serde_json::{Value, json};
 use std::{
     env,
     fs::File,
     io::{self, BufRead, Read, Write},
-    os::windows::process::CommandExt,
-    process::{Command, Stdio},
-    sync::{Mutex, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -19,90 +21,6 @@ struct Shim {
     idle: Mutex<Vec<File>>,
 }
 impl Shim {
-    fn attach(&self, mut pipe: File, single: bool) -> Result<File> {
-        let pid = verify_peer(&pipe, false, "neo-broker.exe")?;
-        let mut h = self.hello.clone();
-        h["single"] = json!(single);
-        h["state"] = json!(self.cfg.state_id());
-        send(&mut pipe, &h)?;
-        let ack = receive(&mut pipe)?;
-        ensure!(
-            ack["pid"] == pid
-                && ack["protocol_ver"] == neo_protocol::VERSION
-                && ack["state"] == h["state"]
-                && (h["shared_host"] != true || ack["shared_host"] == true),
-            "bad handshake"
-        );
-        Ok(pipe)
-    }
-    fn start_or_connect(&self, single: bool) -> Result<File> {
-        match self.cfg.connect_wait(Duration::from_millis(150)) {
-            Ok(file) => return self.attach(file, single),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let start = Instant::now();
-        let mut cmd = Command::new(sibling("neo-broker.exe")?);
-        if neo_protocol::settings::current()?.is_none() {
-            if let Some(name) = &self.cfg.suffix {
-                cmd.args(["--pipe-name", name]);
-            }
-            let parent = self.cfg.state.parent().context("state path")?;
-            cmd.arg("--state-dir").arg(parent);
-            if self.cfg.core_only {
-                cmd.arg("--core-only");
-            }
-        }
-        for pair in env::args_os().collect::<Vec<_>>().windows(2) {
-            if pair[0] == "--config"
-                || pair[0] == "--profile-dir"
-                || pair[0] == "--browser-exe"
-                || pair[0] == "--browser-sha256"
-            {
-                cmd.args(pair);
-            }
-        }
-        // A persistent broker must never inherit host pipes.
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::{
-            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-        };
-        for handle in [
-            io::stdin().as_raw_handle(),
-            io::stdout().as_raw_handle(),
-            io::stderr().as_raw_handle(),
-        ] {
-            if !handle.is_null()
-                && handle != INVALID_HANDLE_VALUE
-                && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x08000000)
-            .spawn()?;
-        let budget = Duration::from_secs(2);
-        while start.elapsed() < budget {
-            match self
-                .cfg
-                .connect_wait(budget.saturating_sub(start.elapsed()))
-            {
-                Ok(f) => return self.attach(f, single),
-                Err(e) if matches!(e.raw_os_error(), Some(2 | 231)) => {
-                    if child.try_wait()?.is_some() {
-                        bail!("broker failed")
-                    };
-                    std::thread::park_timeout(Duration::from_millis(1));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        bail!("broker startup deadline")
-    }
     fn call(&self, r: &Value) -> Result<Value> {
         let read = readonly(r);
         let buf = frame(r)?;
@@ -113,10 +31,26 @@ impl Shim {
                 .then(|| self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop())
                 .flatten();
             let reserve = || spawn_lock(&self.cfg);
-            let gate = cached.is_none().then(reserve).transpose()?;
+            let mut gate = cached.is_none().then(reserve).transpose()?;
             let mut pipe = match cached {
                 Some(f) => f,
-                None => self.start_or_connect(!read)?,
+                None => {
+                    let cleanup = r["method"] == "session.drain_and_cleanup"
+                        || (r["params"]["name"] == "workspace_cleanup"
+                            && r["params"]["arguments"]["action"] == "check");
+                    let connect = || connect_broker(&self.cfg, &self.hello, !read, cleanup);
+                    match connect() {
+                        Err(e) if e.to_string() == "DRAINING" => {
+                            // No request bytes have been sent. Never wait for
+                            // handoff while owning the admission mutex.
+                            drop(gate);
+                            let _upgrade = upgrade_lock(&self.cfg)?;
+                            gate = Some(reserve()?);
+                            connect()?
+                        }
+                        f => f?,
+                    }
+                }
             };
             if !read && self.cfg.suffix.is_some() && r["params"]["arguments"]["action"] == "submit"
             {
@@ -153,7 +87,7 @@ impl Shim {
     }
     fn answer(&self, r: &Value) -> Value {
         self.call(r)
-            .unwrap_or_else(|_| err(&r["id"], -32001, "BROKER_UNAVAILABLE"))
+            .unwrap_or_else(|e| transport_error(&r["id"], e))
     }
     fn stop(&self) -> Result<Value> {
         let gate = spawn_lock(&self.cfg)?;
@@ -165,7 +99,7 @@ impl Shim {
             }
             other => other?,
         };
-        let mut f = self.attach(f, true)?;
+        let mut f = attach(&self.cfg, &self.hello, f, true, true)?;
         send(
             &mut f,
             &json!({"jsonrpc":"2.0","id":1,"method":"session.drain_and_cleanup"}),
@@ -175,6 +109,10 @@ impl Shim {
         ensure!(result["result"].is_object(), "cleanup unavailable");
         Ok(result["result"].clone())
     }
+}
+#[test]
+fn shim_size_budget() {
+    assert!(include_str!("main.rs").lines().count() <= 300);
 }
 fn next(input: &mut impl BufRead) -> Result<Option<Value>> {
     loop {
@@ -265,32 +203,40 @@ fn main() -> Result<()> {
         }
         output(&answer)?;
     }
-    const MAX_IN_FLIGHT: usize = 32;
-    // A rendezvous channel adds workers only under load. Scope joins on EOF.
-    let (tx, rx) = mpsc::sync_channel::<Value>(0);
-    let queue = Mutex::new(rx);
+    let limit = if shared { 64 } else { 32 };
+    let active = AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
-    use std::sync::atomic::Ordering::Relaxed;
+    use Ordering::Relaxed;
+    // A bounded queue and an independent in-flight counter avoid the
+    // rendezvous race between a worker completing and polling for more work.
+    let (tx, rx) = mpsc::sync_channel::<Value>(limit);
+    let queue = Mutex::new(rx);
     std::thread::scope(|scope| -> Result<()> {
         let sender = tx;
         let mut workers = 0;
         while let Some(r) = next(&mut input)? {
             ensure!(!failed.load(Relaxed), "stdout closed");
-            if let Err(mpsc::TrySendError::Full(r)) = sender.try_send(r) {
-                if workers < MAX_IN_FLIGHT {
-                    workers += 1;
-                    std::thread::Builder::new().spawn_scoped(scope, || {
-                        loop {
-                            let job = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                            let Ok(req) = job else { break };
-                            if output(&shim.answer(&req)).is_err() {
-                                failed.store(true, Relaxed);
-                            }
-                        }
-                    })?;
-                }
-                sender.send(r)?;
+            let count = active.fetch_add(1, Relaxed) + 1;
+            if count > limit && shared {
+                active.fetch_sub(1, Relaxed);
+                output(&err(&r["id"], -32009, "SHIM_OVERLOADED"))?;
+                continue;
             }
+            if workers < count && workers < limit {
+                workers += 1;
+                std::thread::Builder::new().spawn_scoped(scope, || {
+                    loop {
+                        let job = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(req) = job else { break };
+                        let answer = shim.answer(&req);
+                        active.fetch_sub(1, Relaxed);
+                        if output(&answer).is_err() {
+                            failed.store(true, Relaxed);
+                        }
+                    }
+                })?;
+            }
+            sender.send(r)?;
         }
         Ok(())
     })?;
