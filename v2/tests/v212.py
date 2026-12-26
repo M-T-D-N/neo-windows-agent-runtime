@@ -303,7 +303,7 @@ def upgrade(h, tabs):
     }
     pending = h.send("work_item", task_id=A, action="prepare", _delay_ms=1200, **job)
     marker = ("prepare admitted " + job["idempotency_key"]).encode()
-    b.wait(lambda: marker in (b.root / "events.log").read_bytes())
+    b.wait(lambda: marker in (b.evidence / "events.log").read_bytes())
     assert h.responses.empty()
     b.broker = b.start(
         [

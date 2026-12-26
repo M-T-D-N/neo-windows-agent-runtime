@@ -173,7 +173,7 @@ def restart(c):
     assert after["pid"] == b.broker.pid and after["browser_attached"]
     assert after["browser_pid"] == before["pid"] and b.live()[0] == before
     assert status["browser_generation"] == after["browser_generation"]
-    launches = (b.root/"events.log").read_bytes().count(b"dedicated browser pid=")
+    launches = (b.evidence/"events.log").read_bytes().count(b"dedicated browser pid=")
     assert launches == 1
     stage("G5", extra_launches=launches-1, first_status_ms=elapsed, pid=before["pid"], old=old.pid,
           new=b.broker.pid, attached=True, generation=after["browser_generation"])

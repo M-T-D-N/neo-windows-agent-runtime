@@ -123,7 +123,7 @@ def captures(c):
     )
     assert not b.portfile.exists()
     lease = c.new("/one")["lease_id"]
-    directory = b.root / "captures"
+    directory = b.evidence / "captures"
     directory.mkdir()
     saved = {}
     for fmt, ext, magic in [
@@ -140,6 +140,7 @@ def captures(c):
         assert not list(directory.glob("*.tmp"))
         inline = b.content(c.call("capture", lease_id=lease, format=fmt))
         assert base64.b64decode(inline["data"]).startswith(magic)
+        b.fixture.retain_capture(f)
         saved[fmt] = info["bytes"]
     d = directory / "directory.png"
     d.mkdir()
@@ -401,7 +402,7 @@ def run(c):
     history(c)
     uploads(c)
     script_popups()
-    proof = (b.root / "popup-test.log").read_bytes()
+    proof = (b.evidence / "popup-test.log").read_bytes()
     assert proof.count(b"UNWIND_OK LAYOUT_FAILED") == 2, proof[-800:]
     b.stage("unwind", closed_capture_errors=2, original="LAYOUT_FAILED")
 

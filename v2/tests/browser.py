@@ -11,6 +11,7 @@ import re
 import secrets
 import socket
 import sqlite3
+from contextlib import closing
 import subprocess as sp
 import sys
 import threading
@@ -25,16 +26,16 @@ import psutil
 
 if not __debug__:
     raise RuntimeError("assertions required")
-z = Path(os.environ["CARGO_TARGET_DIR"]).resolve().parent
-exe = Path(os.environ.get("NEO_TEST_BIN", z / "target/release")).resolve(strict=True)
+from neo_fixture import Fixture, shutdown, test_bin
+
+exe = test_bin()
 neo = Path(sys.argv[1]).resolve(strict=True)
 assert (
     hashlib.sha256(neo.read_bytes()).hexdigest()
     == "575545a1bb3aa5ccb2b442e4ea1730872a331703a7cb76ce3fa8076606857e63"
 )
-key = uuid.uuid4().hex
-root = z / key
-root.mkdir()
+fixture = Fixture()
+key, root, evidence = fixture.key, fixture.root, fixture.evidence
 profile = root / "browser"
 name = "neo-broker-test-" + key
 args = ["--pipe-name", name, "--state-dir", str(root)]
@@ -53,7 +54,7 @@ out = result["suites"]
 
 
 def save():
-    (root / "result.json").write_text(json.dumps(result, indent=2), encoding="utf8")
+    fixture.save(result)
 
 
 def identity(pid):
@@ -279,11 +280,11 @@ def quit_browser():
     if info:
         p = psutil.Process(info[0]["pid"])
         asyncio.run(independent("Browser.close", {}))
-        p.wait(10)
+        assert p.wait(10) == 0, "browser exit"
 
 
 def rows(sql):
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as c:
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as c:
         return c.execute(sql).fetchall()
 
 
@@ -461,7 +462,7 @@ checked = 0
 def check_health():
     global checked
     assert not violations.is_set(), "foreground violation (see foreground.jsonl)"
-    path = root / "events.log"
+    path = fixture.events
     if path.exists() and path.stat().st_size > checked:
         with path.open("rb") as f:
             f.seek(max(0, checked - 40))
@@ -514,7 +515,7 @@ class Observe:
                     neo=pid == self.pid or image.lower()=="chrome.exe", fixture=pid==self.pid,
                     iconic=bool(u.IsIconic(h)))
                 self.events.append(event_info)
-                with (root / "foreground.jsonl").open("a", encoding="utf8") as f:
+                with (evidence / "foreground.jsonl").open("a", encoding="utf8") as f:
                     print(json.dumps(event_info), file=f)
                 violations.set()
             if event == 0x8002 and owner(h) == self.pid and cls(h) == "#32770":
@@ -1254,52 +1255,52 @@ def run(c):
     assert len(receipts) == 1
 
 
-def main():
+def finish_broker(process, timeout=8):
+    if process.poll() is None:
+        result["shutdown"] = admin().returncode
+    result["broker_exit"] = process.wait(timeout)
+    if result.get("shutdown", 0) != 0 or result["broker_exit"] != 0:
+        raise RuntimeError("broker shutdown failed")
+
+
+def stop_clients():
+    shutdown(*(client.stop for client in clients))
+
+
+def main(setup=None):
     global log, site, broker
-    print("fixture", key, flush=True)
     with (
-        (root / "events.log").open("wb") as log,
+        fixture.session(result, check_health),
+        fixture.events.open("wb") as log,
         Server(("127.0.0.1", 0), Handler) as server,
     ):
+        if setup:
+            setup()
         site = f"http://127.0.0.1:{server.server_port}"
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        negative_signatures()
-        broker = start(
-            [
-                exe / "neo-broker.exe",
-                *args,
-                "--profile-dir",
-                profile,
-                "--browser-exe",
-                neo,
-            ]
-        )
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        broker = None
         try:
-            # SQLite opens before the broker starts listening.
+            negative_signatures()
+            broker = start(
+                [
+                    exe / "neo-broker.exe",
+                    *args,
+                    "--profile-dir",
+                    profile,
+                    "--browser-exe",
+                    neo,
+                ]
+            )
             pipe = "\\\\.\\pipe\\" + name
             wait(lambda: ct.windll.kernel32.WaitNamedPipeW(pipe, 10) or broker.poll() is not None)
             if broker.poll() is not None:
                 raise RuntimeError("broker startup")
-            c = Client()
-            run(c)
-            check_health()
-            result["completed"] = True
+            run(Client())
         finally:
-            save()
-            try:
-                quit_browser()
-            finally:
-                for obj in clients:
-                    obj.stop()
-                if broker.poll() is None:
-                    result["shutdown"] = admin().returncode
-                result["broker_exit"] = broker.wait(8)
-                server.shutdown()
-                save()
-                print("shutdown", broker.returncode, flush=True)
-                check_health()
-                integrations = profile / ".browseros/.browserclaw/harness-integrations/skills.json"
-                assert not integrations.exists(), "test browser reconciled host skills"
+            shutdown(quit_browser, stop_clients,
+                     lambda: finish_broker(broker) if broker is not None else None,
+                     server.shutdown, worker.join)
 
 
 if __name__ == "__main__":

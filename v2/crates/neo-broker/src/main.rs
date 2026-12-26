@@ -156,6 +156,52 @@ fn anonymous_read(r: &Value) -> bool {
         )
 }
 
+// Codex validates MCP text against the Stop hook schema. Keep the full
+// structured report for clients, including preserved leases and warnings.
+fn codex_stop_result(mut response: Value) -> Value {
+    let result = &mut response["result"];
+    let report = &result["structuredContent"];
+    if report["cleanupVerified"] != true {
+        result["isError"] = json!(true);
+        result["content"][0]["text"] = json!("Neo cleanup could not be verified");
+        return response;
+    }
+    let output = if report.get("warning").is_some() || report["reconcile"].as_u64().unwrap_or(0) > 0
+    {
+        json!({"systemMessage":"Neo preserved pending work. Check workspace_cleanup inventory before continuing."})
+    } else {
+        json!({})
+    };
+    result["content"][0]["text"] = json!(output.to_string());
+    response
+}
+
+#[test]
+fn stop_output_preserves_report_and_flags_unverified_cleanup() -> Result<()> {
+    for report in [
+        json!({"cleanupVerified":true,"closed":1}),
+        json!({"cleanupVerified":true,"warning":"SUBMITTING"}),
+        json!({"cleanupVerified":true,"reconcile":1}),
+        json!({"cleanupVerified":false}),
+        json!({}),
+    ] {
+        let reply = codex_stop_result(tool(&json!(1), report.clone()));
+        let result = &reply["result"];
+        assert_eq!(result["structuredContent"], report);
+        assert_eq!(result["isError"], report["cleanupVerified"] != true);
+        if result["isError"] == false {
+            let output: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or_default())?;
+            if report.get("closed").is_some() {
+                assert_eq!(output, json!({}));
+            } else {
+                assert!(output["systemMessage"].is_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn router(
     db: &Db,
     task: &str,
@@ -241,6 +287,18 @@ async fn router(
         return Ok(tool(id, v));
     }
     let task = effective;
+    let success = |v| {
+        let reply = tool(id, v);
+        if compat
+            && action == Some("check")
+            && hello["client_kind"] == "codex"
+            && a["stop_hook_active"].is_boolean()
+        {
+            codex_stop_result(reply)
+        } else {
+            reply
+        }
+    };
     if let Some(h) = hub {
         let cleanup = method == "session.drain_and_cleanup"
             || (compat && matches!(action, Some("check" | "finish")));
@@ -293,7 +351,7 @@ async fn router(
                     res
                 }
                 Ok(v) if method == "session.drain_and_cleanup" => ok(id, v),
-                Ok(v) => tool(id, v),
+                Ok(v) => success(v),
                 Err(e) => {
                     let message = e.to_string();
                     let tag = if message.len() < 60
@@ -344,7 +402,7 @@ async fn router(
             v["warning"] = json!("SUBMITTING")
         }
         return Ok(if method == "tools/call" {
-            tool(id, v)
+            success(v)
         } else {
             ok(id, v)
         });

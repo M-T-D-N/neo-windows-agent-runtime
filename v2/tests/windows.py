@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import sqlite3
+from contextlib import closing
 import subprocess as sp
 import threading
 import time
@@ -19,22 +20,24 @@ import psutil
 
 if not __debug__:
     raise RuntimeError("run with assertions")
-z = Path(os.environ["CARGO_TARGET_DIR"]).parent.resolve()
-exe = Path(os.environ.get("NEO_TEST_BIN", z / "target/release")).resolve(strict=True)
+from neo_fixture import Fixture, shutdown, test_bin
+
+exe = test_bin()
 shim, broker = [
     (exe / (name + ".exe")).resolve(strict=True) for name in ["neo-shim", "neo-broker"]
 ]
-key = uuid.uuid4().hex
+fixture = Fixture()
+key = fixture.key
 name = "neo-broker-test-" + key
 pipe = "\\\\.\\pipe\\" + name
-base = z / "state"
+base = fixture.root / "state"
 base.mkdir(exist_ok=True)
-exe = z / "next" / key / "agent" / "2.0.5"
+exe = fixture.root / "agent" / "2.0.5"
 exe.mkdir(parents=True)
 for binary in (shim, broker):
     shutil.copyfile(binary, exe / binary.name)
 shim, broker = exe / shim.name, exe / broker.name
-alt = exe.parent / "2.1.7" / "neo-broker.exe"
+alt = exe.parent / "2.1.8" / "neo-broker.exe"
 alt.parent.mkdir(parents=True)
 shutil.copyfile(broker, alt)
 
@@ -87,7 +90,7 @@ def wait(f, seconds=6):
 
 
 def rows(sql):
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.5) as c:
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as c:
         return c.execute(sql).fetchall()
 
 
@@ -123,7 +126,7 @@ class Client:
     def stop(self):
         if self.p.poll() is None:
             self.p.stdin.close()
-            assert self.p.wait(8) == 0
+        assert self.p.wait(8) == 0
         self.p.stdout.close()
 
 
@@ -429,7 +432,7 @@ def exercise(listener):
     hook_ms = ms(t)
     assert hook_result == {"running": False, "closed": 0, "cleanupVerified": False, "warning": "BROKER_ABSENT"} and not db.exists()
     sp.run(
-        [z / "target/release/examples/seed_leases.exe", name, task],
+        [Path(os.environ["CARGO_TARGET_DIR"]) / "release/examples/seed_leases.exe", name, task],
         check=True,
         creationflags=sp.CREATE_NO_WINDOW,
     )
@@ -542,7 +545,7 @@ def exercise(listener):
         return done
 
     def trace():
-        return (z / (key + ".log")).read_text(encoding="utf8", errors="replace")
+        return fixture.events.read_text(encoding="utf8", errors="replace")
 
     def switch(old, g, path, extra):
         u = launch([path, *opt, "--upgrade", *extra])
@@ -738,7 +741,6 @@ def exercise(listener):
     assert out["5"]["kernel_create_mode_8"]
     print("recovery", out["2"], out["3"], "timing", hook_ms, first, flush=True)
     assert first <= 150 and hook_ms < 20 and latency <= 200
-    evidence["passed"] = True
 
 
 def series():
@@ -758,19 +760,18 @@ def main():
     global history, clients, log, evidence
     history = []
     clients = []
-    evidence = {"pipe": name, "results": {}, "processes": history}
-    with (z / (key + ".log")).open("wb") as log:
+    evidence = {"pipe": name, "results": {}, "processes": history, "passed": False}
+
+    def stop_broker():
+        d = admin("--shutdown")
+        evidence["shutdown_exit"] = d.returncode
+        assert d.returncode == 0
+
+    with fixture.session(evidence), fixture.events.open("wb") as log:
         try:
             series()
         finally:
-            d = admin("--shutdown")
-            for c in clients:
-                c.stop()
-            print("evidence", key, flush=True)
-            evidence["shutdown_exit"] = d.returncode
-            print("shutdown", d.returncode, d.stderr[:160])
-            (z / (key + ".json")).write_text(json.dumps(evidence, indent=2))
-            assert d.returncode == 0
+            shutdown(stop_broker, *(c.stop for c in clients))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Run host compatibility contracts on a disposable local browser and pipe."""
+import json
 import os
 import subprocess as sp
 import uuid
@@ -49,6 +50,19 @@ def run(c):
         cold = c.call("workspace_cleanup", action=action, task_id=x, stop_hook_active=False)
         assert cold["cleanupVerified"] and not cold["browser_attached"] and cold["closed"] == 0
         assert not b.portfile.exists()
+    for host, action, flag, hook in [
+        (c, "check", False, True),
+        (c, "check", True, True),
+        (c, "check", None, False),
+        (c, "finish", False, False),
+        (other, "check", False, False),
+    ]:
+        args = {} if flag is None else {"stop_hook_active": flag}
+        result = host.raw("workspace_cleanup", action=action, task_id=x, **args)["result"]
+        summary = result["structuredContent"]
+        assert not result["isError"] and summary["cleanupVerified"] and summary["task_id"] == x
+        assert json.loads(result["content"][0]["text"]) == ({} if hook else summary)
+    b.stage("codex_stop", hook_shapes=2, ordinary_reports=3)
     old = other.new()
     assert other.raw("workspace_cleanup", action="begin", task_id=y)["error"]["code"] == -32006
     assert not other.begin()["bound"] and old["target_id"] in ids()
@@ -97,7 +111,7 @@ def run(c):
                         "--browser-exe", b.neo])
     # The previous DB still exists. Wait for this new broker's actual listener.
     marker = f"CreateNamedPipeW ok mode=8 pid={b.broker.pid}".encode()
-    b.wait(lambda: marker in (b.root / "events.log").read_bytes().splitlines())
+    b.wait(lambda: marker in (b.evidence / "events.log").read_bytes().splitlines())
     report = c.call("workspace_cleanup", action="check")
     assert report["closed"] == 1 and report["cleanupVerified"], report
     assert unverified["target_id"] not in ids() and durable["target_id"] in ids()

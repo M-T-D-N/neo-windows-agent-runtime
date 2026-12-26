@@ -309,7 +309,7 @@ def script_popups():
                 "lifecycle-fixture","--lib","smoke::popup_test","--","--exact","--nocapture"],
                env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=150,
                creationflags=sp.CREATE_NO_WINDOW)
-    (b.root/"popup-test.log").write_bytes(r.stdout)
+    (b.evidence/"popup-test.log").write_bytes(r.stdout)
     trial = b.root/"trial/profile"
     assert (trial/"fixture-home").is_dir()
     assert not (trial/".browseros/.browserclaw/harness-integrations/skills.json").exists()

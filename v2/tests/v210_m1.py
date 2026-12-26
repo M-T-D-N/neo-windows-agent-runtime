@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import sqlite3
+from contextlib import closing
 import subprocess as sp
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -99,7 +100,7 @@ def navigate(c, lease):
 def seed():
     src = Path(__file__).resolve().parents[1] / "crates/neo-store/src"
     b.db.parent.mkdir()
-    with sqlite3.connect(b.db) as conn:
+    with closing(sqlite3.connect(b.db)) as conn, conn:
         for name in ("schema.sql", "guards.sql"):
             conn.executescript((src / name).read_text(encoding="utf8"))
         conn.execute("PRAGMA user_version=4")
@@ -162,7 +163,7 @@ def peers():
             assert data["result"]["structuredContent"]["pid"] == b.broker.pid
         else:
             assert data["error"]["message"] == "BROKER_UNAVAILABLE", data
-    b.stage("H10", accepted=2, rejected=3, shim_build="2.1.7", shim_folder="2.0.5")
+    b.stage("H10", accepted=2, rejected=3, shim_build="2.1.8", shim_folder="2.0.5")
 
 
 def keepalive():
@@ -171,7 +172,7 @@ def keepalive():
         lifecycle.script_popups()
     finally:
         os.environ.pop("NEO_KEEPALIVE_TRIAL")
-    proof = (b.root / "popup-test.log").read_bytes()
+    proof = (b.evidence / "popup-test.log").read_bytes()
     m = re.search(rb"KEEPALIVE_OK (\d+) (\d+)", proof)
     assert m and 9000 <= int(m[1]) <= 27000 and int(m[2]) > int(m[1]), proof[-800:]
     b.stage("H9_keepalive", lost_ms=int(m[1]), reattached_ms=int(m[2]),
@@ -190,7 +191,7 @@ def run(c):
 
 
 if __name__ == "__main__":
-    binaries = b.root / "agent/2.1.7"
+    binaries = b.root / "agent/2.1.8"
     binaries.mkdir(parents=True)
     for name in ("neo-shim.exe", "neo-broker.exe"):
         shutil.copyfile(b.exe / name, binaries / name)

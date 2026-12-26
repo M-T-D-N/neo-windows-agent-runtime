@@ -96,7 +96,7 @@ def modern():
         for _ in range(10):
             t = clock()
             c = b.Client(str(uuid.uuid4()))
-            assert rpc(c, "initialize")["serverInfo"]["version"] == "2.1.7"
+            assert rpc(c, "initialize")["serverInfo"]["version"] == "2.1.8"
             assert len(rpc(c, "tools/list")["tools"]) >= 25
             stats.setdefault("initialize_ms", []).append(ms(t))
             clients.append(c)
@@ -137,34 +137,31 @@ def modern():
         stats["hook_process"] = measured(clients[-1].hook, 5)
         c.close(lease)
     finally:
-        try:
-            b.quit_browser()
-        finally:
-            for c in b.clients:
-                c.stop()
+        def stop_broker():
             assert b.admin().returncode == 0
             stats["shutdown"] = True
 
+        b.shutdown(b.quit_browser, b.stop_clients, stop_broker)
+
 
 if __name__ == "__main__":
-    print("fixture", b.key, flush=True)
     b.page = e.page
-    e.Image.new("RGB", (9, 7), "#4daeda").save(fixture)
+    report["passed"] = False
     with (
+        b.fixture.session(report, b.check_health),
         b.Server(("127.0.0.1", 0), Local) as server,
-        (b.root / "benchmark.log").open("wb") as b.log,
+        b.fixture.events.open("wb") as b.log,
     ):
+        e.Image.new("RGB", (9, 7), "#4daeda").save(fixture)
         b.site = f"http://127.0.0.1:{server.server_port}"
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
         try:
             modern()
             s = report["modern"]
             s["cold_ms"] = round(
                 s["launch_ms"] + s["initialize_ms"][0] + s["first_list_ms"], 3
             )
-            report["passed"] = True
         finally:
-            server.shutdown()
-            (b.root / "bench.json").write_text(
-                json.dumps(report, indent=2), encoding="utf8"
-            )
+            b.shutdown(server.shutdown, worker.join)
+    (b.evidence / "bench.json").write_text(json.dumps(report, indent=2), encoding="utf8")

@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "neo-broker"
-version = "2.1.7"
+version = "2.1.8"
 dependencies = [
  "anyhow",
  "neo-cdp",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "neo-cdp"
-version = "2.1.7"
+version = "2.1.8"
 dependencies = [
  "anyhow",
  "base64",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "neo-protocol"
-version = "2.1.7"
+version = "2.1.8"
 dependencies = [
  "anyhow",
  "serde",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "neo-shim"
-version = "2.1.7"
+version = "2.1.8"
 dependencies = [
  "anyhow",
  "neo-protocol",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "neo-store"
-version = "2.1.7"
+version = "2.1.8"
 dependencies = [
  "anyhow",
  "serde_json",

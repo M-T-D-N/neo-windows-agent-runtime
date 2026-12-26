@@ -117,7 +117,7 @@ async def large(c, peer, fmt, height):
                 del png
             print("reference", fmt, reference, flush=True)
             assert reference > 52_000_000, reference
-        folder = b.root / "captures"
+        folder = b.evidence / "captures"
         folder.mkdir(exist_ok=True)
         dest = folder / (str(height) + (".png" if fmt == "screenshot" else ".pdf"))
         before = set(folder.iterdir())
@@ -171,6 +171,7 @@ async def large(c, peer, fmt, height):
             assert 45_000_000 <= len(raw) == data["bytes"] <= 49_000_000, data["bytes"]
             assert hashlib.sha256(raw).hexdigest() == data["sha256"]
             assert set(folder.iterdir()) == before | {dest}
+            b.fixture.retain_capture(dest)
             info.update(bytes=len(raw), sha256=data["sha256"])
         # Release the fixture's full-size backing store before restoring
         # device metrics or destroying its target. Never mutate a user page.
@@ -352,7 +353,7 @@ def drain(c):
     source = c.new("/stream")
     # The stream is populated at 10Hz in the page and the last sample
     # commits the batch. The server must drain a real pending CDP evaluation.
-    log = b.root / "events.log"
+    log = b.evidence / "events.log"
     with ThreadPoolExecutor(2) as pool:
         ready = observer.call(
             "wait_event",
@@ -504,5 +505,4 @@ def run(c):
 if __name__ == "__main__":
     b.page = page
     b.run = run
-    seed_v5()
-    b.main()
+    b.main(setup=seed_v5)

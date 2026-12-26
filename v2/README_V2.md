@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.7
+# Neo Windows Agent Runtime 2.1.8
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -38,7 +38,7 @@ Pass the actual non-nil UUID as `arguments.task_id`, including on `workspace_cle
 
 Use distinct JSON-RPC IDs and correlate replies by ID. Dedicated sessions support 32 concurrent calls after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
 
-## Working with 2.1.7
+## Working with 2.1.8
 
 Claimed tabs start with `dirty="unknown"` even when ephemeral. Cleanup preserves them. To return control without closing the tab, call `tabs(action="release", lease_id=…)` and verify that it becomes unmanaged. Reconcile pending submissions first. A later claim issues a new lease.
 

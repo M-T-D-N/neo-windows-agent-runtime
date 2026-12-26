@@ -123,18 +123,16 @@ def cold_launch(mode):
         assert b.live()[0] == rec and b.pages()
         elapsed = b.ms(start)
     finally:
-        try:
-            b.quit_browser()
-        finally:
-            for client in b.clients:
-                client.stop()
-            if broker is not None and broker.poll() is None:
-                assert b.admin().returncode == 0 and broker.wait(10) == 0
-            counts = monitor.finish()
+        counts = collections.Counter()
+
+        def finish_monitor():
+            counts.update(monitor.finish())
+
+        b.shutdown(b.quit_browser, b.stop_clients,
+                   lambda: b.finish_broker(broker, 10) if broker is not None else None,
+                   finish_monitor)
     assert monitor.started[rec["pid"]] == "chrome.exe" and counts["chrome.exe"] > 1
     assert not counts["browseros-claw-server.exe"], counts
-    assert not list(b.root.rglob(".browserclaw/harness-integrations/skills.json"))
-    b.result["completed"] = True
     b.stage(
         "cold_launch",
         mode=mode,
@@ -148,5 +146,5 @@ def cold_launch(mode):
 
 if __name__ == "__main__":
     print("fixture", b.key, flush=True)
-    with (b.root / "events.log").open("wb") as b.log:
+    with b.fixture.session(b.result, b.check_health), b.fixture.events.open("wb") as b.log:
         cold_launch(sys.argv[2])
