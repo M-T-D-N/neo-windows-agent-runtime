@@ -558,9 +558,22 @@ async fn serve(
         }
         ensure!(single || neo_protocol::readonly(&r), "unreserved mutation");
         let started = std::time::Instant::now();
-        let answer = router(&db, &task, &r, &hello, mode, hub.as_ref())
-            .await
-            .unwrap_or_else(|e| failure(&r["id"], e));
+        let request = router(&db, &task, &r, &hello, mode, hub.as_ref());
+        // One outstanding request per shim pipe. Abandon only passive download
+        // waits on disconnect; never cancel a dispatched write on transport loss.
+        let answer = if !single
+            && r["method"] == "tools/call"
+            && r["params"]["name"] == "wait_event"
+            && r["params"]["arguments"]["event"] == "download_done"
+        {
+            tokio::select! {
+                result=request=>result,
+                _=p.read_u8()=>return Ok(()),
+            }
+        } else {
+            request.await
+        }
+        .unwrap_or_else(|e| failure(&r["id"], e));
         if answer.get("error").is_some() {
             diagnostic::record(diagnostic::Event::RequestFailed, started);
         }

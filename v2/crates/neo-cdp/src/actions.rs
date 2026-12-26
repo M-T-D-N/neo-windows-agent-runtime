@@ -19,6 +19,14 @@ fn close_outcome(current: Option<&Page>, prior: &Page, opted_in: bool) -> Option
     }
     Some(Some(d))
 }
+struct ClearSubmission<'a>(&'a Page);
+impl Drop for ClearSubmission<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.submission.lock() {
+            *slot = None;
+        }
+    }
+}
 struct Closing<'a>(&'a Live, &'a Page, &'a str);
 impl Drop for Closing<'_> {
     fn drop(&mut self) {
@@ -759,6 +767,12 @@ impl Live {
         };
         let (files, expected) = tokio::task::spawn_blocking(move || upload_files(paths)).await??;
         let sid = &p.session;
+        let chooser = wire::Reset::arm(
+            &self.link,
+            sid,
+            "Page.setInterceptFileChooserDialog",
+            json!({"enabled":false}),
+        )?;
         self.link
             .send(
                 sid,
@@ -791,14 +805,7 @@ impl Live {
             if let Some(n)=a["image_count"].as_u64(){ensure!(image["count"]==n,"IMAGE_COUNT_MISMATCH")}
             Ok(wrap(p,json!({"image":image,"http":status})))
         }.await;
-        let reset = self
-            .link
-            .send(
-                sid,
-                "Page.setInterceptFileChooserDialog",
-                json!({"enabled":false}),
-            )
-            .await;
+        let reset = chooser.restore(&self.link).await;
         if let Ok(obj) = input {
             let _ = self
                 .link
@@ -963,6 +970,8 @@ impl Live {
                     .replace('\\', r"\\")
                     .replace('?', r"\?")
                     .replace('*', r"\*");
+                let fetch = wire::Reset::arm(&self.link, &p.session, "Fetch.disable", json!({}))?;
+                let submission = ClearSubmission(p);
                 self.link
                     .send(
                         &p.session,
@@ -1035,12 +1044,8 @@ impl Live {
                     anyhow::Ok(())
                 }
                 .await;
-                if let Ok(mut slot) = p.submission.lock() {
-                    *slot = None;
-                }
-                self.link
-                    .send(&p.session, "Fetch.disable", json!({}))
-                    .await?;
+                drop(submission);
+                fetch.restore(&self.link).await?;
                 execution
             }
             .await;

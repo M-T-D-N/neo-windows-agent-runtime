@@ -134,7 +134,8 @@ async a=>{
       if(!choices.some(([u,v])=>hitAt(x=l+u*(right-l),y=t+v*(bottom-t))))return fail('ELEMENT_OBSCURED');
       globalThis.__neoPoint={node:e,x,y,box:[l,t,right,bottom]};
     }
-    return {ok:true,x,y};
+    const link=e.closest('a[href]');
+    return {ok:true,x,y,blank:link?.target.toLowerCase()==='_blank'?link.href:undefined};
  }
  if(a.op==='check'){
     const raw=e.isContentEditable?lines(e):(e.matches('button,a')?text(e):(e.value??text(e)));

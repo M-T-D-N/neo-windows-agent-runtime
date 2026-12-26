@@ -2,6 +2,110 @@ use super::*;
 use crate::actions::wrap;
 use sha2::{Digest, Sha256};
 use std::io::Read;
+const BEHAVIOR: &str = "Browser.setDownloadBehavior";
+fn defaults() -> Value {
+    json!({"behavior":"default","eventsEnabled":false})
+}
+
+#[derive(Default)]
+pub(super) struct DownloadScope {
+    // Hold only across transitions, never while waiting for the file.
+    transition: Mutex<()>,
+    active: std::sync::Mutex<Option<Active>>,
+}
+struct Intent {
+    target: String,
+    filter: String,
+    direct: bool,
+}
+struct Active {
+    users: Vec<Arc<Intent>>,
+    reset: wire::Reset,
+}
+pub(super) struct DownloadLease<'a>(Option<&'a DownloadScope>, Arc<Intent>);
+
+impl DownloadScope {
+    pub(super) fn direct_link(&self, id: &str, url: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|a| {
+                a.users.iter().any(|u| {
+                    u.target == id && (u.direct || !u.filter.is_empty()) && url.contains(&u.filter)
+                })
+            })
+    }
+    pub(super) async fn enter<'a>(
+        &'a self,
+        link: &Link,
+        path: &std::path::Path,
+        id: &str,
+        a: &Value,
+    ) -> Result<DownloadLease<'a>> {
+        let user = Arc::new(Intent {
+            target: id.to_owned(),
+            filter: a["url_contains"].as_str().unwrap_or_default().to_owned(),
+            direct: a["action"] == "download",
+        });
+        let _transition = self.transition.lock().await;
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = active.as_mut() {
+                cur.users.push(user.clone());
+                return Ok(DownloadLease(Some(self), user));
+            }
+            *active = Some(Active {
+                users: vec![user.clone()],
+                reset: wire::Reset::arm(link, "", BEHAVIOR, defaults())?,
+            });
+        }
+        let lease = DownloadLease(Some(self), user);
+        link.send(
+            "",
+            BEHAVIOR,
+            json!({"behavior":"allowAndName","eventsEnabled":true,
+            "downloadPath":path.to_string_lossy().trim_start_matches(r"\\?\")}),
+        )
+        .await?;
+        Ok(lease)
+    }
+    fn leave(&self, user: &Arc<Intent>, cancelled: bool) -> Option<wire::Reset> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let users = &mut active.as_mut()?.users;
+        users.retain(|u| !Arc::ptr_eq(u, user));
+        if !users.is_empty() {
+            return None;
+        }
+        let reset = active.take()?.reset;
+        if cancelled {
+            // Publish the reset under the same lock as the zero transition.
+            drop(reset);
+            None
+        } else {
+            Some(reset)
+        }
+    }
+}
+impl DownloadLease<'_> {
+    async fn finish(mut self, link: &Link, result: Result<Value>) -> Result<Value> {
+        let scope = self.0.context("DOWNLOAD_SCOPE")?;
+        let _transition = scope.transition.lock().await;
+        self.0 = None;
+        if let Some(reset) = scope.leave(&self.1, false) {
+            reset.restore(link).await.context("DOWNLOAD_RESET_FAILED")?;
+        }
+        result
+    }
+}
+impl Drop for DownloadLease<'_> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.0.take() {
+            scope.leave(&self.1, true);
+        }
+    }
+}
+
 fn timeout_result() -> Value {
     json!({"matched":false,"timed_out":true})
 }
@@ -46,6 +150,24 @@ impl Live {
         a: &Value,
         since: Option<u64>,
     ) -> Result<Value> {
+        if a["event"] != "download_done" {
+            return self.observe_event(p, a, since).await;
+        }
+        let scope = self
+            .download_scope
+            .enter(&self.link, &self.downloads, &p.id, a)
+            .await?;
+        if self
+            .endpoint
+            .as_ref()
+            .is_some_and(|(cfg, _)| cfg.disposable)
+        {
+            eprintln!("download wait armed");
+        }
+        let result = self.observe_event(p, a, since).await;
+        scope.finish(&self.link, result).await
+    }
+    async fn observe_event(&self, p: &Page, a: &Value, since: Option<u64>) -> Result<Value> {
         // p is the initial snapshot, including the session and event cursors.
         // Observers must never hold the writer gate while awaiting a match.
         let ms = a["timeout_ms"].as_u64().unwrap_or(5000);
@@ -131,8 +253,16 @@ impl Live {
         request["event"] = json!("download_done");
         request["kind"] = json!("click");
         req(a, "ref")?;
-        self.trusted_click(p, &request, sent).await?;
-        self.wait_event(p, &request, None).await
+        let scope = self
+            .download_scope
+            .enter(&self.link, &self.downloads, &p.id, a)
+            .await?;
+        let result = async {
+            self.trusted_click(p, &request, sent).await?;
+            self.observe_event(p, &request, None).await
+        }
+        .await;
+        scope.finish(&self.link, result).await
     }
 }
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
@@ -178,6 +308,7 @@ fn file_proof(path: &std::path::Path, expected: u64, cap: u64) -> Result<Value> 
             && path.canonicalize()? == path,
         "DOWNLOAD_CHANGED"
     );
+    retention::mark(path, &file);
     Ok(json!({"path":path,"bytes":bytes,"sha256":format!("{:x}",hash.finalize())}))
 }
 

@@ -1,4 +1,5 @@
 mod reconcile;
+mod retention;
 mod smoke;
 pub use smoke::smoke;
 mod actions;
@@ -155,6 +156,8 @@ impl<'a> Claim<'a> {
 struct Live {
     endpoint: Option<(Launch, identity::Identity)>,
     downloads: std::path::PathBuf,
+    download_scope: events::DownloadScope,
+    _download_dir: Option<std::fs::File>,
     link: Link,
     pid: u32,
     g: i64,
@@ -176,6 +179,7 @@ pub struct Hub {
 impl Hub {
     pub fn configured(db: &Db) -> Result<Option<Arc<Self>>> {
         Ok(Launch::configured()?.map(|cfg| {
+            retention::prune(&cfg.root, std::time::SystemTime::now());
             Arc::new(Self {
                 cfg,
                 db: Arc::downgrade(db),
@@ -244,21 +248,23 @@ impl Hub {
         let link = Link::connect(&identity.socket).await?;
         let version = link.send("", "Browser.getVersion", json!({})).await?;
         let cfg = self.cfg.clone();
-        let (downloads, identity) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (downloads, pin, identity) = tokio::task::spawn_blocking(move || -> Result<_> {
             ensure!(
                 version["product"].is_string() && cfg.identify()? == identity,
                 "IDENTITY_CHANGED"
             );
             let downloads = cfg.root.join("neo-downloads");
             std::fs::create_dir_all(&downloads)?;
-            ensure!(
-                downloads.canonicalize()?.parent() == Some(cfg.root.as_path()),
-                "BAD_DOWNLOAD_DIR"
-            );
-            Ok((downloads, identity))
+            let pin = retention::pin(&downloads)?;
+            Ok((downloads, pin, identity))
         })
         .await??;
-        link.send("","Browser.setDownloadBehavior",json!({"behavior":"allowAndName","eventsEnabled":true,"downloadPath":downloads.to_string_lossy().trim_start_matches(r"\\?\")})).await?;
+        link.send(
+            "",
+            "Browser.setDownloadBehavior",
+            json!({"behavior":"default","eventsEnabled":false}),
+        )
+        .await?;
         link.watch_targets().await?;
         let db = self.db.upgrade().context("DRAINING")?;
         let mut s = db.lock().await;
@@ -276,6 +282,8 @@ impl Hub {
         let live = Arc::new(Live {
             endpoint: Some((self.cfg.clone(), identity.clone())),
             downloads,
+            download_scope: Default::default(),
+            _download_dir: Some(pin),
             link,
             pid: identity.id,
             g,
@@ -345,6 +353,11 @@ impl Hub {
             let _ = w.await;
         }
         self.current.send_replace(None);
+        let root = self.cfg.root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            retention::prune(&root, std::time::SystemTime::now())
+        })
+        .await;
     }
     async fn live(self: &Arc<Self>) -> Result<Arc<Live>> {
         if let Some(s) = self.active() {

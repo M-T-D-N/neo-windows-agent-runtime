@@ -32,7 +32,7 @@ exe = test_bin()
 neo = Path(sys.argv[1]).resolve(strict=True)
 assert (
     hashlib.sha256(neo.read_bytes()).hexdigest()
-    == "575545a1bb3aa5ccb2b442e4ea1730872a331703a7cb76ce3fa8076606857e63"
+    == "1c590e549f046c483ee754f1125e2ef30ceb36d5f270b990abbd2558dc646217"
 )
 fixture = Fixture()
 key, root, evidence = fixture.key, fixture.root, fixture.evidence
@@ -1099,13 +1099,18 @@ def upgrade(c):
 
 def recovery(c):
     old = live()[0]
-    quit_browser()
-    wait(lambda: not c.call("browser_status").get("browser_attached"))
+    process = psutil.Process(old["pid"])
+    asyncio.run(independent("Browser.close", {}))
+    # The watcher starts on CDP disconnect. Waiting for all of Chrome to
+    # exit first loses part of that interval on a busy machine.
+    wait(lambda: c.call("browser_status").get("reattaching") is True)
     t = clock()
+    assert process.wait(10) == 0, "browser exit"
+    exit_ms = ms(t)
     # Six watcher delays total 12.1 seconds, plus identity checks.
     wait(lambda: c.call("browser_status").get("reattaching") is False, 17)
     waited = ms(t)
-    assert waited > 11500
+    assert waited > 11500, (waited, exit_ms)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         dead = s.getsockname()[1]
@@ -1122,7 +1127,7 @@ def recovery(c):
         stage("warm_start",minimized=True,foreground=False,events=obs.events)
         elapsed = ms(t)
     physical_close(c, l["lease_id"])
-    stage("stale", waited_ms=waited, relaunch_ms=elapsed, unbound_port_recovered=True)
+    stage("stale", waited_ms=waited, exit_ms=exit_ms, relaunch_ms=elapsed, unbound_port_recovered=True)
 
 
 def permissions(c):
@@ -1267,7 +1272,7 @@ def stop_clients():
     shutdown(*(client.stop for client in clients))
 
 
-def main(setup=None):
+def main(setup=None, after_shutdown=None):
     global log, site, broker
     with (
         fixture.session(result, check_health),
@@ -1301,6 +1306,8 @@ def main(setup=None):
             shutdown(quit_browser, stop_clients,
                      lambda: finish_broker(broker) if broker is not None else None,
                      server.shutdown, worker.join)
+        if after_shutdown:
+            after_shutdown()
 
 
 if __name__ == "__main__":

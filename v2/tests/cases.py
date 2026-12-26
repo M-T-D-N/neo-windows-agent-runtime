@@ -166,9 +166,8 @@ async def cancel(c, l):
             {
                 "method": "Browser.setDownloadBehavior",
                 "params": {
-                    "behavior": "allowAndName",
+                    "behavior": "default",
                     "eventsEnabled": True,
-                    "downloadPath": str(b.profile / "neo-downloads"),
                 },
                 "id": 1,
             }

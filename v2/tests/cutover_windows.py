@@ -24,10 +24,10 @@ from neo_fixture import run_package, shutdown as finish_steps
 
 def exercise(fixture, neo, folder, root):
     root.mkdir()
-    new = root / "agent/2.1.8"
-    old = root / "agent/2.1.7"
+    new = root / "agent/2.1.9"
+    old = root / "agent/2.1.8"
     old.mkdir(parents=True)
-    with zipfile.ZipFile(folder / "neo-windows-agent-runtime-2.1.8.zip") as z:
+    with zipfile.ZipFile(folder / "neo-windows-agent-runtime-2.1.9.zip") as z:
         z.extractall(new)
     for binary in new.iterdir():
         fixture.expect_readonly(binary)

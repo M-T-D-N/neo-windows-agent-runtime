@@ -586,5 +586,4 @@ if __name__ == "__main__":
     b.run = run
     b.page = page
     b.Handler = Local
-    b.main()
-    transport.correlate()
+    b.main(after_shutdown=transport.correlate)

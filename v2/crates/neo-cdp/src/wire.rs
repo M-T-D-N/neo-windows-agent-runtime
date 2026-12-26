@@ -9,6 +9,8 @@ use tokio_tungstenite::{
 mod dialog;
 mod dispatch;
 mod downloads;
+mod reset;
+pub(crate) use reset::Reset;
 mod draft;
 mod history;
 use dispatch::Dispatch;
@@ -545,7 +547,11 @@ impl Link {
             let init = tokio::try_join!(
                 link.send(&sid, "Page.enable", json!({})),
                 link.send(&sid, "Target.setAutoAttach", auto()),
-                link.send(&sid, "Network.enable", json!({})),
+                link.send(
+                    &sid,
+                    "Network.enable",
+                    json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0})
+                ),
                 link.send(&sid, "Inspector.enable", json!({})),
                 link.send(&sid, "Runtime.runIfWaitingForDebugger", json!({}))
             );
@@ -768,6 +774,8 @@ mod tests {
             pid: 0,
             g,
             downloads: Default::default(),
+            download_scope: Default::default(),
+            _download_dir: None,
             parking: Mutex::new(()),
             first_window: Mutex::new(()),
             released: watch::channel(Default::default()).0,
@@ -845,6 +853,12 @@ mod tests {
                     .await?
                     .context("missing command")?;
                 assert_eq!(v["sessionId"], "original");
+                if v["method"] == "Network.enable" {
+                    assert_eq!(
+                        v["params"],
+                        json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0})
+                    );
+                }
                 acks.insert(req(&v, "method")?.to_string(), reply);
             }
             assert!(acks.contains_key("Network.enable"));

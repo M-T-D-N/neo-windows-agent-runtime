@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.8
+# Neo Windows Agent Runtime 2.1.9
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -38,7 +38,7 @@ Pass the actual non-nil UUID as `arguments.task_id`, including on `workspace_cle
 
 Use distinct JSON-RPC IDs and correlate replies by ID. Dedicated sessions support 32 concurrent calls after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
 
-## Working with 2.1.8
+## Working with 2.1.9
 
 Claimed tabs start with `dirty="unknown"` even when ephemeral. Cleanup preserves them. To return control without closing the tab, call `tabs(action="release", lease_id=…)` and verify that it becomes unmanaged. Reconcile pending submissions first. A later claim issues a new lease.
 
@@ -51,6 +51,8 @@ Shared hosts admit 64 concurrent calls. A `SHIM_OVERLOADED` response means the c
 - Scope `read` and `snapshot` to one element with `root_selector`. Use `>>>` between shadow roots. The returned references work in `act`. Each scope has a separate diff baseline. Use `navigate` with `back` or `forward` without a URL. Check `final_url` and page state after navigation. For `select` pass an enabled option's value or unique trimmed label. Values take priority.
 
 - Send only authorized files with `transfer(action="upload")`. Supply either `path` or a nonempty `paths` array. Use `verify_mode="files"` without an endpoint to check names, byte sizes and count in the input. Selection may trigger an immediate upload. `response` checks HTTP 2xx for an exact `endpoint` or a specific `endpoint_contains`. `image` requires an exact endpoint, HTTP 2xx and positive image width. Omitting the mode with an endpoint selects `image`.
+- Ordinary downloads use the browser settings. Prefer `transfer(action="download")` or start a `wait_event(event="download_done")` with a specific `url_contains` before clicking. Avoid concurrent manual downloads while the browser-wide destination is temporarily redirected. The last operation restores the default on completion, timeout or cancellation.
+- For a matching new-tab link the runtime uses Chromium’s Alt-click download gesture to avoid raising the window. On startup and drain the broker removes only verified MCP files older than 30 days in the profile’s neo-downloads directory. Legacy files without a matching NTFS ownership receipt, linked files and busy files are retained.
 - For downloads from the page, a popup or an iframe, wait for `download_done` on the initiating tab. Match the URL when possible. Verify the byte count and SHA-256. Treat `file.suggested_filename` as a sanitized suggestion only.
 - Inspect `snapshot.frames` for each child's index, name, sanitized URL and `oopif` flag. Use `frame_path` with a zero-based index, name or URL per level for nested same-origin frames and out-of-process iframes. Check the frame before acting.
 - On React/Vue forms, `fill` uses `beforeinput`, the native value setter, `input` and `change` for text areas and supported inputs including `number` and `date`. Verify application state. Keep passwords, one-time codes, card fields and file inputs out of `fill`.

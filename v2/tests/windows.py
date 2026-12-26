@@ -37,7 +37,7 @@ exe.mkdir(parents=True)
 for binary in (shim, broker):
     shutil.copyfile(binary, exe / binary.name)
 shim, broker = exe / shim.name, exe / broker.name
-alt = exe.parent / "2.1.8" / "neo-broker.exe"
+alt = exe.parent / "2.1.9" / "neo-broker.exe"
 alt.parent.mkdir(parents=True)
 shutil.copyfile(broker, alt)
 

@@ -53,6 +53,12 @@ impl Live {
             self.check_document(root)?;
         }
         let sent = Sent::default();
+        let focus_reset = wire::Reset::arm(
+            &self.link,
+            &root.session,
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled":false}),
+        )?;
         let run = async {
             self.link
                 .send(
@@ -111,13 +117,7 @@ impl Live {
                     _=lost.changed()=>{},
                 }
             }
-            let ack = link
-                .send(
-                    &page.session,
-                    "Emulation.setFocusEmulationEnabled",
-                    json!({"enabled":false}),
-                )
-                .await;
+            let ack = focus_reset.restore(&link).await;
             let ok = match ack {
                 Ok(_) => true,
                 Err(e) => {
@@ -245,7 +245,13 @@ impl Live {
         let coords = self.pointer_coordinates(p, &point).await?;
         let ((x, y), _) = coords;
         let sid = &p.session;
-        let mouse = |ty: &str, button: &str, buttons: u8, count: u8| json!({"type":ty,"x":x,"y":y,"button":button,"buttons":buttons,"clickCount":count,"pointerType":"mouse"});
+        // Chromium raises even a minimized window for a foreground _blank tab.
+        // Use Chromium's Alt-click download gesture only for a matching link.
+        let direct_download = a["kind"] == "click"
+            && point["blank"]
+                .as_str()
+                .is_some_and(|url| self.download_scope.direct_link(&p.id, url));
+        let mouse = |ty: &str, button: &str, buttons: u8, count: u8| json!({"type":ty,"modifiers":if direct_download {1} else {0},"x":x,"y":y,"button":button,"buttons":buttons,"clickCount":count,"pointerType":"mouse"});
         let method = "Input.dispatchMouseEvent";
         // A cold widget can ACK a press before routing it to the document.
         // Prime the input route once per widget. Repeated moves to the same
@@ -277,7 +283,8 @@ impl Live {
             let check = self.js_in(p, ctx, "confirm", a).await?;
             Self::available(&check)?;
             ensure!(
-                self.pointer_coordinates(p, &check).await? == coords,
+                self.pointer_coordinates(p, &check).await? == coords
+                    && check["blank"] == point["blank"],
                 "ELEMENT_CHANGED"
             );
             if count > 1 {

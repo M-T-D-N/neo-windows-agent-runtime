@@ -385,5 +385,4 @@ if __name__ == "__main__":
         del requests[b.site + "/save/lost"]
 
     b.run = probe
-    b.main()
-    correlate()
+    b.main(after_shutdown=correlate)

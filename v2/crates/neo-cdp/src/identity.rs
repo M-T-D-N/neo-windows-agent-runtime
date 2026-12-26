@@ -30,7 +30,7 @@ pub struct Launch {
     pub exe: PathBuf,
     pub root: PathBuf,
     pin: Option<String>,
-    disposable: bool,
+    pub(super) disposable: bool,
 }
 #[derive(PartialEq, Clone)]
 pub struct Identity {

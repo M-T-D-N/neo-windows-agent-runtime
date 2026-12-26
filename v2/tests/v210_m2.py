@@ -265,8 +265,12 @@ def downloads(c):
             result = c.call("transfer", action="download", ref="#normal", **args)
         else:
             with ThreadPoolExecutor(1) as pool:
+                marker = b"download wait armed"
+                def armed():
+                    return (b.evidence / "events.log").read_bytes().count(marker)
+                count = armed()
                 pending = pool.submit(other.call, "wait_event", event="download_done", **args)
-                threading.Event().wait(.15)
+                b.wait(lambda: armed() > count)
                 click = dict(ref="#popup") if kind == "popup" else dict(ref="#down",frame_path=["child"])
                 assert c.call("act", lease_id=l, kind="click", **click)["dispatched"]
                 result = pending.result(timeout=8)
