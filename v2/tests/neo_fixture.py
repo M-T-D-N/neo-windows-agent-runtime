@@ -68,7 +68,15 @@ class Fixture:
         base = LAYOUT.task_scratch("workspace", task, create=False)
         if supplied and Path(supplied) != base:
             raise ValueError("expected a workspace task root")
-        self.base = LAYOUT.task_scratch("workspace", task, create=True)
+        base = LAYOUT.task_scratch("workspace", task, create=True)
+        # Keep a qualification run inside its pre-created task subdirectory.
+        if run := os.getenv("NEO_TEST_RUN"):
+            if not (run.startswith("neo-v") and run[5:].isascii() and run[5:].isdigit()):
+                raise ValueError("invalid Neo run directory")
+            base = base / run
+            if base.resolve(strict=True) != base:
+                raise ValueError("redirected Neo run directory")
+        self.base = base
         self.key = uuid.uuid4().hex
         self.ids = {base: identity(base)}
         for category in ("evidence", "ephemeral"):

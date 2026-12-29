@@ -254,6 +254,15 @@ async fn router(
     {
         return Ok(err(id, -32006, "TASK_SCOPE_MISMATCH"));
     }
+    // Older hosts can still have the retired alias in their tool cache.
+    // Do not send expressions to the browser or misreport an adapter outage.
+    if method == "tools/call" && name == "evaluate" {
+        return Ok(err(
+            id,
+            -32602,
+            "UNSUPPORTED_TOOL: evaluate. Use read, snapshot, extract_many or supported run_plan steps.",
+        ));
+    }
     let target = if method == "tools/call" {
         canonical(name)
     } else {
@@ -574,8 +583,9 @@ async fn serve(
             request.await
         }
         .unwrap_or_else(|e| failure(&r["id"], e));
-        if answer.get("error").is_some() {
-            diagnostic::record(diagnostic::Event::RequestFailed, started);
+        if let Some(error) = answer.get("error") {
+            let tag = diagnostic::ErrorTag::classify(error);
+            diagnostic::record(diagnostic::Event::RequestFailed(tag), started);
         }
         reply(&mut p, answer).await?;
         if single {

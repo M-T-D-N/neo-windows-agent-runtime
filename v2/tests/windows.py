@@ -37,7 +37,7 @@ exe.mkdir(parents=True)
 for binary in (shim, broker):
     shutil.copyfile(binary, exe / binary.name)
 shim, broker = exe / shim.name, exe / broker.name
-alt = exe.parent / "2.1.9" / "neo-broker.exe"
+alt = exe.parent / "2.1.10" / "neo-broker.exe"
 alt.parent.mkdir(parents=True)
 shutil.copyfile(broker, alt)
 
@@ -314,7 +314,7 @@ def inspect_meta(c, g, core):
     assert m == listed["_meta"] == boot(c, "ping")["_meta"]
     assert m["broker_generation"] == g and m["core_only"] is core
     names = [v["name"] for v in listed["tools"]]
-    assert len(set(names)) == len(names) == (12 if core else 32), names
+    assert len(set(names)) == len(names) == (12 if core else 31), names
     return {
         "generation": g,
         "count": len(names),
@@ -341,7 +341,6 @@ def check_aliases(c):
         "pdf",
         "wait",
         "windows",
-        "evaluate",
         "run",
         "name_session",
         "save_skill",
@@ -353,6 +352,12 @@ def check_aliases(c):
     ]
     names = {v["name"] for v in boot(c, "tools/list")["tools"]}
     assert set(aliases) <= names
+    assert "evaluate" not in names and "run_plan" in names
+    for args in ({}, {"expression": "not-for-execution"}, {"steps": []}):
+        reply = c.raw(msg("evaluate", args))
+        assert reply["error"]["code"] == -32602
+        assert reply["error"]["message"].startswith("UNSUPPORTED_TOOL: evaluate.")
+        assert "not-for-execution" not in str(reply)
     for op in aliases:
         result = c.raw(msg(op, {"action": "check"}))
         if op in ("workspace_cleanup", "runtime_status"):

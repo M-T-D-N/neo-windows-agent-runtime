@@ -61,7 +61,7 @@ pub fn bootstrap(r: &Value, generation: i64, core_only: bool) -> Option<Value> {
         _ => None,
     }
 }
-pub const ALIASES: [(&str, &str); 25] = [
+pub const ALIASES: [(&str, &str); 24] = [
     ("runtime_status", "browser_status"),
     ("tabs", "tabs"),
     ("tab_groups", "tabs"),
@@ -78,7 +78,6 @@ pub const ALIASES: [(&str, &str); 25] = [
     ("pdf", "capture"),
     ("wait", "wait_event"),
     ("windows", "tabs"),
-    ("evaluate", "run_plan"),
     ("run", "run_plan"),
     ("name_session", "work_item"),
     ("save_skill", "run_plan"),
@@ -338,6 +337,12 @@ mod tests {
     fn compatibility() {
         let all = advertised(false);
         assert_eq!(advertised(true).len(), 12);
+        for core_only in [true, false] {
+            let tools = advertised(core_only);
+            assert!(!tools.iter().any(|t| t["name"] == "evaluate"));
+            assert!(tools.iter().any(|t| t["name"] == "run_plan"));
+        }
+        assert_eq!(canonical("evaluate"), "evaluate");
         for (alias, _) in ALIASES {
             assert_eq!(all.iter().filter(|t| t["name"] == alias).count(), 1)
         }

@@ -1,4 +1,4 @@
-"""2.1.9 acceptance with local, disposable UI, state and pipe names."""
+"""2.1.10 acceptance with local, disposable UI, state and pipe names."""
 
 import ctypes as ct
 import json
@@ -232,7 +232,7 @@ def mismatch():
         v212.rejected(result, -32010, "BROKER_VERSION_MISMATCH")
         data = result["error"]["data"]
         assert (data["broker_pid"], data["shim_pid"]) == (peer.pid, proc.pid)
-        assert data["broker_version"] == "2.0.0" and data["shim_version"] == "2.1.9"
+        assert data["broker_version"] == "2.0.0" and data["shim_version"] == "2.1.10"
         assert (
             data["shared_host_requested"] == shared and not data["shared_host_accepted"]
         )
@@ -334,26 +334,61 @@ def diagnostics(c):
         log.write_bytes(data)
         canary = uuid.uuid4().hex
         error = c.raw(
-            "tabs",
-            action="invalid",
+            "evaluate",
+            expression="document.cookie + '" + canary + "'",
+            path="/private/" + canary,
             url="https://example.invalid/?q=" + canary,
             headers={"Authorization": "Bearer " + canary},
             body=canary,
-        )
-        assert "error" in error
+        )["error"]
+        assert error["code"] == -32602 and error["message"].startswith("UNSUPPORTED_TOOL:")
+        assert c.raw("tabs", action="list", task_id=canary)["error"]["code"] == -32006
+        assert c.raw("tabs", action="list", task_id="!" + canary)["error"]["code"] == -32602
+        browser_errors = {}
+        for code, args in [
+            ("INVALID_URL", dict(action="open", url=f"file:///private/{canary}?token={canary}")),
+            ("LEASE_NOT_FOUND", dict(action="close", lease_id=canary)),
+        ]:
+            failure = c.raw("tabs", **args)["error"]
+            assert failure["code"] == -32007 and failure["data"]["code"] == code
+            browser_errors[code] = failure["code"]
         assert set(log.parent.glob("broker.log*")) == {log, past}
         assert past.read_bytes() == data
         raw = log.read_bytes()
-        assert (
-            b" RequestFailed " in raw
-            and canary.encode() not in raw
-            and len(raw) <= 1 << 20
-        )
-        for record in raw.splitlines():
-            ts, level, event, version, pid, elapsed = record.split()
-            assert ts.isdigit() and elapsed.isdigit() and int(pid) == b.broker.pid
-            assert (level, event, version) == (b"ERROR", b"RequestFailed", b"2.1.9")
-    b.stage("G7_log", rotations=i + 1, bytes=[len(raw), len(data)], canary_hits=0)
+        for content in (raw, past.read_bytes()):
+            assert 0 < len(content) <= 1 << 20 and content.isascii()
+            for secret in (
+                canary.encode(), b"example.invalid", b"document.cookie", b"evaluate",
+                b"/private/", b"file://", b"?token=", b"Bearer", b"Authorization",
+            ):
+                assert secret not in content
+        tags = [log_tag(record) for record in raw.splitlines()]
+        assert tags == [
+            "UNSUPPORTED_TOOL", "TASK_SCOPE_MISMATCH", "INVALID_PARAMS",
+            "INVALID_URL", "LEASE_NOT_FOUND",
+        ], tags
+    b.stage(
+        "G7_log", rotations=i + 1, bytes=[len(raw), len(data)], canary_hits=0,
+        tags=tags, browser_errors=browser_errors,
+    )
+
+
+def logged_error(c, name, rpc, code, **args):
+    log = b.db.parent / "broker.log"
+    offset = log.stat().st_size
+    error = c.raw(name, **args)["error"]
+    assert error["code"] == rpc and error["data"]["code"] == code
+    record, = log.read_bytes()[offset:].splitlines()
+    tag = log_tag(record)
+    assert tag == code
+    b.stage("G7_" + code, rpc=rpc, tag=tag)
+
+
+def log_tag(record):
+    ts, level, event, version, pid, elapsed, tag = record.split()
+    assert ts.isdigit() and elapsed.isdigit() and int(pid) == b.broker.pid
+    assert (level, event, version) == (b"ERROR", b"RequestFailed", b"2.1.10")
+    return tag.decode("ascii")
 
 
 def resume_dialog(c):
@@ -376,14 +411,9 @@ def resume_dialog(c):
             assert not v213.listed(c)[target]["dialog_pending"]
             returned.set()
         else:
-            v213.failed(
-                c.raw(
-                    "navigate",
-                    **args,
-                    wait_until="domcontentloaded",
-                    dialog_policy={"mode": "defer"},
-                ),
-                "DIALOG_DEFERRED",
+            logged_error(
+                c, "navigate", -32008, "DIALOG_DEFERRED", **args,
+                wait_until="domcontentloaded", dialog_policy={"mode": "defer"},
             )
         b.wait(lambda target=target: v213.listed(c)[target]["dialog_pending"])
         row = v213.listed(c)[target]
@@ -432,8 +462,12 @@ def run(c):
     mismatch()
     job_test(True)
     job_test(False)
-    c.new("", tier="durable")
+    tab = c.new("", tier="durable")
     with b.Observe(b.live()[0]["pid"]):
+        logged_error(
+            c, "act", -32007, "ELEMENT_NOT_FOUND",
+            kind="click", lease_id=tab["lease_id"], ref="#missing-" + uuid.uuid4().hex,
+        )
         editor(c)
         mixed(c)
         resume_dialog(c)

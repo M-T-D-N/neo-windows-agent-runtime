@@ -1,4 +1,4 @@
-# Neo Windows Agent Runtime 2.1.9
+# Neo Windows Agent Runtime 2.1.10
 
 Runtime for Windows x64. Keep this directory read-only. The browser, accounts, state and host configuration are never bundled. Use a trusted copy of the external SHA256SUMS file to verify the ZIP first. Its internal SHA256SUMS detects unpacking errors. SOURCE.json identifies the exact source revision, build inputs and unmodified outputs. No server overlay is applied.
 
@@ -28,7 +28,7 @@ Verify the archive first. Extract it into a fresh local agent/<version> director
 
 This verifies SHA256SUMS, protects the runtime, updates only the two Neo command values and synchronizes both skills. The agents copy becomes read-only. Check its digest after BrowserClaw reconciliation. Each file replacement is atomic. Keep other writers idle. On a handled error the coordinator restores its own unchanged writes. A crash or failed handoff requires inspecting the lock, broker owner, settings and database before recovery. File rollback cannot undo a schema change.
 
-Win32_Process.Create starts --upgrade independently of the calling shell. With no owner it starts cold. Otherwise only the verified previous or current broker on this pipe may drain. A shim tries to break away from its parent job. If refused it starts detached inside that job, where job closure can still terminate it. Use the WMI path for such hosts. After a browser pointer switch, run the same coordinated upgrade. Verify the reported PID with --config and --probe-owner --ready, then reconnect each host. BROKER_VERSION_MISMATCH (-32010) reports both versions and PIDs when an authenticated peer rejects protocol or shared-host negotiation. Check the installed pair before retrying. State diagnostics retain broker.log and broker.log.1 up to 1 MiB each, with time, level, event, version, PID and elapsed milliseconds.
+Win32_Process.Create starts --upgrade independently of the calling shell. With no owner it starts cold. Otherwise only the verified previous or current broker on this pipe may drain. A shim tries to break away from its parent job. If refused it starts detached inside that job, where job closure can still terminate it. Use the WMI path for such hosts. After a browser pointer switch, run the same coordinated upgrade. Verify the reported PID with --config and --probe-owner --ready, then reconnect each host. BROKER_VERSION_MISMATCH (-32010) reports both versions and PIDs when an authenticated peer rejects protocol or shared-host negotiation. Check the installed pair before retrying. State diagnostics retain `broker.log` and `broker.log.1` up to 1 MiB each. Each ASCII line has six space-separated fields: Unix time in milliseconds, level, event, version, PID and elapsed milliseconds. Starting with 2.1.10 only `RequestFailed` appends a seventh field, a fixed error tag such as `UNSUPPORTED_TOOL`. Readers should also accept older six-field failures after upgrades. The broker classifies JSON-RPC errors by number and known codes or message prefixes. Unknown details collapse to a category or `OTHER`. No request arguments, paths, URLs, expressions or raw error text are copied to these logs.
 
 ## Sharing a shim across Antigravity conversations
 
@@ -38,7 +38,7 @@ Pass the actual non-nil UUID as `arguments.task_id`, including on `workspace_cle
 
 Use distinct JSON-RPC IDs and correlate replies by ID. Dedicated sessions support 32 concurrent calls after binding. Wait for each dependent write to complete before sending its successor. Reconcile uncertain writes before proceeding.
 
-## Working with 2.1.9
+## Working with 2.1.10
 
 Claimed tabs start with `dirty="unknown"` even when ephemeral. Cleanup preserves them. To return control without closing the tab, call `tabs(action="release", lease_id=…)` and verify that it becomes unmanaged. Reconcile pending submissions first. A later claim issues a new lease.
 
@@ -97,6 +97,10 @@ The broker starts Neo without its automatic window. Opening the first page creat
 Choose the flow before starting a submission. Keep the atomic contract mandatory for work_item submit and run_plan work_submit on trusted supporting endpoints. Never switch methods or issue a new key to retry a refused or uncertain dispatch.
 
 For ordinary web apps without atomic-v1, such as Gmail, use a site-specific one-shot flow only with explicit user authorization covering the account, recipients, exact content, attachments and sending scope. Verify those details and the current draft in the page immediately before dispatch. Stop on any mismatch. Perform exactly one act click on a uniquely verified send control or one act press with a site-supported shortcut such as Control+Enter. Verify the outcome in the UI and the matching sent item. On timeout, disconnection, missing confirmation or contradictory evidence, preserve the draft and reconcile first. Never automatically repeat the action or try the other method. This path cannot guarantee server-side deduplication.
+
+## Tool compatibility
+
+The default catalog contains 31 tools including compatibility names. The core catalog retains 12. A cached call to the retired `evaluate` alias returns `-32602 UNSUPPORTED_TOOL` without contacting the browser. Use `read`, `snapshot` or `extract_many` for inspection and a supported structured `run_plan` step for an action. Arbitrary JavaScript is not accepted.
 
 ## Source and build
 
